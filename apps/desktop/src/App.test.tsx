@@ -277,6 +277,32 @@ describe("Screenstory desktop application", () => {
     expect(await screen.findByText(/Timeline saved · revision 2/)).toBeTruthy();
   });
 
+  it("shows one tutorial step at a time and navigates between steps", async () => {
+    const twoStepTimeline = {
+      ...timeline,
+      steps: [
+        timeline.steps[0],
+        { ...timeline.steps[0], id: "step-2", title: "Save changes", description: "Save the updated settings.", startMs: 2500, endMs: 5000 },
+      ],
+    };
+    invoke.mockImplementation((command: string) => {
+      if (command === "list_projects") return Promise.resolve([project]);
+      if (command === "get_active_project") return Promise.resolve(project);
+      if (command === "list_recordings") return Promise.resolve([recording]);
+      if (command === "get_timeline_for_recording") return Promise.resolve(twoStepTimeline);
+      return standard(command);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open timeline" }));
+    expect(await screen.findByRole("textbox", { name: "Step title" })).toHaveValue("Open settings");
+    expect(screen.getByText("Step 1 of 2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Next step" }));
+    expect(screen.getByRole("textbox", { name: "Step title" })).toHaveValue("Save changes");
+    expect(screen.getByText("Step 2 of 2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Previous step" }));
+    expect(screen.getByRole("textbox", { name: "Step title" })).toHaveValue("Open settings");
+  });
+
   it("accepts a zoom suggestion and saves a bilingual annotation", async () => {
     invoke.mockImplementation((command: string) => {
       if (command === "list_projects") return Promise.resolve([project]);
