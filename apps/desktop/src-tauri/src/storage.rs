@@ -82,6 +82,7 @@ pub fn resolve_project(id: &str) -> Result<PathBuf, String> {
 pub fn project_roots() -> Result<Vec<PathBuf>, String> {
     let catalog = load_catalog()?;
     let mut roots = vec![legacy_projects_root()?, catalog.storage_root];
+    roots.extend(catalog.project_paths.values().filter_map(|path| path.parent().map(Path::to_path_buf)));
     roots.sort();
     roots.dedup();
     Ok(roots)
