@@ -69,10 +69,12 @@ The preview mirrors the FFmpeg export:
 | Escape | Clear selection |
 | + / − | Timeline zoom in / out |
 | Ctrl+S | Save |
+| Ctrl+B | Split the clip under the playhead (SPEC-027) |
+| Ctrl+Z / Ctrl+Shift+Z | Undo / redo (SPEC-027) |
 
 ## 8. Persistence
 
-No schema change. Edits are local until **Save** creates a new revision (existing optimistic-concurrency flow). Export requires a saved revision.
+Edits are local until **Save** creates a new revision (existing optimistic-concurrency flow). Export requires a saved revision. The non-destructive video track itself is schema v3 — see SPEC-027, which supersedes the original “no schema change” note here.
 
 ## 9. Backend additions
 
@@ -85,4 +87,4 @@ No schema change. Edits are local until **Save** creates a new revision (existin
 - Zoom and caption segments can be selected, moved and trimmed on the timeline. The edits persist after Save and reload.
 - AI steps appear as timeline markers; clicking one seeks the video.
 - Tutorial steps remain editable in their own panel.
-- Export behavior is unchanged.
+- Export renders zooms/captions as before, now on edited time after trim/concat (SPEC-027 §6).

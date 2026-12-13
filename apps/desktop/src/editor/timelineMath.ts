@@ -4,7 +4,8 @@
 import type { TimelineAnnotation, TimelineDocument, TimelineStep, TimelineZoom } from "../types";
 
 export type SegmentKind = "step" | "zoom" | "caption";
-export type Selection = { kind: SegmentKind; id: string } | null;
+/** The timeline can select text/effect blocks and, separately, video-track items. */
+export type Selection = { kind: SegmentKind | "video"; id: string } | null;
 export type Segment = { id: string; startMs: number; endMs: number };
 export type DragMode = "move" | "start" | "end";
 

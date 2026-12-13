@@ -32,6 +32,10 @@ pub struct RenderStatus {
     pub has_audio: bool,
     pub annotation_count: usize,
     pub active_zoom_count: usize,
+    /// Output dimensions recorded at export start (0 for runs created before
+    /// these columns existed). Shown on the completion panel when known.
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -71,6 +75,10 @@ struct RenderPlan {
     timeline_id: String,
     timeline_revision: u64,
     source_duration_ms: u64,
+    edited_duration_ms: u64,
+    frame_rate_num: u32,
+    frame_rate_den: u32,
+    segments: Vec<RenderPlanSegment>,
     output_width: u32,
     output_height: u32,
     frame_rate: String,
@@ -83,6 +91,22 @@ struct RenderPlan {
     subtitle_filter: String,
     subtitle_shaping: String,
 }
+
+/// One item of the edited programme in the order FFmpeg concatenates it.
+/// Clip boundaries are source frame indices; gaps are explicit black/silence.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderPlanSegment {
+    kind: String,
+    id: String,
+    edited_start_frame: u64,
+    edited_end_frame: u64,
+    edited_start_ms: u64,
+    edited_end_ms: u64,
+    source_in_frame: Option<u64>,
+    source_out_frame: Option<u64>,
+}
+
 
 pub(super) struct VideoInfo {
     pub(super) duration_seconds: f64,
@@ -111,7 +135,8 @@ fn now_ms() -> u64 {
 }
 
 pub(super) fn ensure_render_table(project_dir: &Path) -> Result<(), AppError> {
-    db_connection(project_dir)?.execute_batch(
+    let connection = db_connection(project_dir)?;
+    connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS render_runs (
             id TEXT PRIMARY KEY,
             recording_id TEXT NOT NULL,
@@ -128,9 +153,28 @@ pub(super) fn ensure_render_table(project_dir: &Path) -> Result<(), AppError> {
             renderer_version TEXT NOT NULL,
             has_audio INTEGER NOT NULL DEFAULT 0,
             annotation_count INTEGER NOT NULL DEFAULT 0,
-            active_zoom_count INTEGER NOT NULL DEFAULT 0
+            active_zoom_count INTEGER NOT NULL DEFAULT 0,
+            width INTEGER NOT NULL DEFAULT 0,
+            height INTEGER NOT NULL DEFAULT 0
         );"
     ).map_err(|_| AppError::new("RENDER_DATABASE_ERROR", "The project's export history could not be initialized."))?;
+    // Projects created before the width/height columns existed keep a 0 default
+    // for old rows; the columns are added in place without touching history.
+    let mut statement = connection.prepare("PRAGMA table_info(render_runs)")
+        .map_err(|_| AppError::new("RENDER_DATABASE_ERROR", "The project's export history could not be inspected."))?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(1))
+        .map_err(|_| AppError::new("RENDER_DATABASE_ERROR", "The project's export history could not be inspected."))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| AppError::new("RENDER_DATABASE_ERROR", "The project's export history could not be inspected."))?;
+    drop(statement);
+    for column in ["width", "height"] {
+        if !columns.iter().any(|existing| existing == column) {
+            connection.execute(
+                &format!("ALTER TABLE render_runs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
+                [],
+            ).map_err(|_| AppError::new("RENDER_DATABASE_ERROR", "The project's export history could not be upgraded."))?;
+        }
+    }
     Ok(())
 }
 
@@ -166,6 +210,8 @@ fn render_status_from_row(row: &Row<'_>) -> rusqlite::Result<RenderStatus> {
         has_audio: row.get::<_, i64>(12)? != 0,
         annotation_count: row.get::<_, i64>(13)?.max(0) as usize,
         active_zoom_count: row.get::<_, i64>(14)?.max(0) as usize,
+        width: row.get::<_, i64>(15).unwrap_or(0).max(0) as u32,
+        height: row.get::<_, i64>(16).unwrap_or(0).max(0) as u32,
     })
 }
 
@@ -256,6 +302,41 @@ fn active_zoom_segments(document: &timeline::TimelineDocument) -> Vec<&timeline:
     zooms.sort_by_key(|zoom| zoom.start_ms);
     zooms
 }
+
+/// Total length of the edited programme. Cuts remove or keep footage, so this
+/// is what progress, disk estimates and the output duration check must use.
+fn edited_duration_ms(document: &timeline::TimelineDocument) -> u64 {
+    let frames: u64 = document.video_track.iter().map(timeline::VideoTrackItem::frames).sum();
+    timeline::frame_to_ms(frames, document.frame_rate_num, document.frame_rate_den)
+}
+
+fn render_plan_segments(document: &timeline::TimelineDocument) -> Vec<RenderPlanSegment> {
+    let mut edited_frame = 0_u64;
+    document.video_track.iter().map(|item| {
+        let frames = item.frames();
+        let start_frame = edited_frame;
+        edited_frame += frames;
+        let (source_in_frame, source_out_frame) = match item {
+            timeline::VideoTrackItem::Clip { source_in_frame, source_out_frame, .. } =>
+                (Some(*source_in_frame), Some(*source_out_frame)),
+            timeline::VideoTrackItem::Gap { .. } => (None, None),
+        };
+        RenderPlanSegment {
+            kind: match item {
+                timeline::VideoTrackItem::Clip { .. } => "clip",
+                timeline::VideoTrackItem::Gap { .. } => "gap",
+            }.to_string(),
+            id: item.id().to_string(),
+            edited_start_frame: start_frame,
+            edited_end_frame: edited_frame,
+            edited_start_ms: timeline::frame_to_ms(start_frame, document.frame_rate_num, document.frame_rate_den),
+            edited_end_ms: timeline::frame_to_ms(edited_frame, document.frame_rate_num, document.frame_rate_den),
+            source_in_frame,
+            source_out_frame,
+        }
+    }).collect()
+}
+
 
 fn ffnum(value: f64) -> String { format!("{value:.6}") }
 
@@ -489,7 +570,7 @@ fn build_render_request(project_dir: &Path, run_id: String, recording_id: String
     let export_dir = project_dir.join("exports");
     fs::create_dir_all(&export_dir).map_err(|_| AppError::new("EXPORT_STORAGE_FAILED", "The project's export folder could not be created."))?;
     let output_dir = export_dir.canonicalize().map_err(|_| AppError::new("EXPORT_STORAGE_FAILED", "The project's export folder is unavailable."))?;
-    ensure_render_space(&output_dir, video.duration_seconds)?;
+    ensure_render_space(&output_dir, edited_duration_ms(&document) as f64 / 1000.0)?;
     let cache_dir = output_dir.join(".render-cache").join(&run_id);
     fs::create_dir_all(&cache_dir).map_err(|_| AppError::new("EXPORT_STORAGE_FAILED", "The temporary render workspace could not be created."))?;
     let cache_dir = cache_dir.canonicalize().map_err(|_| AppError::new("EXPORT_STORAGE_FAILED", "The temporary render workspace is unavailable."))?;
@@ -504,28 +585,107 @@ fn build_render_request(project_dir: &Path, run_id: String, recording_id: String
     })
 }
 
-fn render_filter(request: &RenderRequest, ass_path: Option<&Path>) -> String {
-    let mut filters = Vec::new();
-    let zooms = active_zoom_segments(&request.timeline);
+fn seconds(ms: u64) -> String { format!("{:.6}", ms as f64 / 1000.0) }
+
+/// Build the FFmpeg filter graph for the edited programme.
+///
+/// Clips are cut from the immutable source by *frame index* and concatenated in
+/// track order; gaps are explicit black video and silence. Zoom and caption
+/// filters are applied after concatenation, on edited time, so preview and
+/// export use the same decisions. Returns the graph and whether audio is mapped.
+fn program_filter_graph(
+    document: &timeline::TimelineDocument,
+    width: u32,
+    height: u32,
+    audio: bool,
+    ass_path: Option<&Path>,
+    subtitle_shaping: &str,
+) -> Result<(String, bool), AppError> {
+    let num = document.frame_rate_num;
+    let den = document.frame_rate_den;
+    let fps = format!("{num}/{den}");
+    let mut chains: Vec<String> = Vec::new();
+    let mut inputs = String::new();
+    for (index, item) in document.video_track.iter().enumerate() {
+        match item {
+            timeline::VideoTrackItem::Clip { source_in_frame, source_out_frame, .. } => {
+                chains.push(format!(
+                    "[0:v]trim=start_frame={source_in_frame}:end_frame={source_out_frame},\
+                     setpts=PTS-STARTPTS,fps={fps},setsar=1,format=yuv420p[v{index}]"
+                ));
+                if audio {
+                    let start_ms = timeline::frame_to_ms(*source_in_frame, num, den);
+                    let end_ms = timeline::frame_to_ms(*source_out_frame, num, den);
+                    chains.push(format!(
+                        "[0:a]atrim=start={}:end={},asetpts=PTS-STARTPTS,\
+                         aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a{index}]",
+                        seconds(start_ms), seconds(end_ms)
+                    ));
+                }
+            }
+            timeline::VideoTrackItem::Gap { duration_frames, .. } => {
+                let duration_ms = timeline::frame_to_ms(*duration_frames, num, den);
+                chains.push(format!(
+                    "color=c=black:s={width}x{height}:r={fps}:d={},\
+                     setsar=1,format=yuv420p[v{index}]",
+                    seconds(duration_ms)
+                ));
+                if audio {
+                    chains.push(format!(
+                        "anullsrc=r=48000:cl=stereo,atrim=duration={},\
+                         aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a{index}]",
+                        seconds(duration_ms)
+                    ));
+                }
+            }
+        }
+        inputs.push_str(&format!("[v{index}]"));
+        if audio {
+            inputs.push_str(&format!("[a{index}]"));
+        }
+    }
+    let count = document.video_track.len();
+    if count == 0 {
+        return Err(AppError::new("TIMELINE_VIDEO_TRACK_INVALID", "The timeline has no video to export."));
+    }
+    chains.push(format!(
+        "{inputs}concat=n={count}:v=1:a={}[cv]{}",
+        if audio { 1 } else { 0 },
+        if audio { "[ca]" } else { "" }
+    ));
+
+    let mut post: Vec<String> = Vec::new();
+    let zooms = active_zoom_segments(document);
     if !zooms.is_empty() {
-        filters.push(zoompan_filter(&zooms, request.video.width, request.video.height, &request.video.frame_rate));
+        post.push(zoompan_filter(&zooms, width, height, &fps));
     }
     if let Some(path) = ass_path {
-        let shaping = if request.subtitle_shaping == "complex" { ":shaping=complex" } else { "" };
-        filters.push(format!("ass=filename='{}'{shaping}", escape_filter_path(path)));
+        let shaping = if subtitle_shaping == "complex" { ":shaping=complex" } else { "" };
+        post.push(format!("ass=filename='{}'{shaping}", escape_filter_path(path)));
     }
-    if filters.is_empty() { "format=yuv420p".to_string() } else { filters.join(",") }
+    if post.is_empty() {
+        post.push("format=yuv420p".to_string());
+    }
+    chains.push(format!("[cv]{}[vout]", post.join(",")));
+    if audio {
+        chains.push("[ca]anull[aout]".to_string());
+    }
+    Ok((chains.join(";"), audio))
 }
 
 fn save_render_plan(request: &RenderRequest, ass: bool) -> Result<(), AppError> {
     let plan = RenderPlan {
-        schema_version: 1,
+        schema_version: 2,
         run_id: request.run_id.clone(),
         recording_id: request.recording_id.clone(),
         source_file_name: request.file_name.clone(),
         timeline_id: request.timeline.timeline_id.clone(),
         timeline_revision: request.timeline.revision,
         source_duration_ms: request.timeline.source_duration_ms,
+        edited_duration_ms: edited_duration_ms(&request.timeline),
+        frame_rate_num: request.timeline.frame_rate_num,
+        frame_rate_den: request.timeline.frame_rate_den,
+        segments: render_plan_segments(&request.timeline),
         output_width: request.video.width,
         output_height: request.video.height,
         frame_rate: request.video.frame_rate.clone(),
@@ -548,7 +708,7 @@ fn save_render_plan(request: &RenderRequest, ass: bool) -> Result<(), AppError> 
     Ok(())
 }
 
-fn validate_output(path: &Path, source: &VideoInfo) -> Result<(u64, f64), AppError> {
+fn validate_output(path: &Path, source: &VideoInfo, expected_seconds: f64) -> Result<(u64, f64), AppError> {
     let size = fs::metadata(path).map_err(|_| AppError::new("EXPORT_OUTPUT_MISSING", "FFmpeg did not create the expected MP4 output."))?.len();
     if size < 1024 { return Err(AppError::new("EXPORT_OUTPUT_INVALID", "The generated MP4 is unexpectedly small.")); }
     let output = Command::new("ffprobe")
@@ -567,8 +727,8 @@ fn validate_output(path: &Path, source: &VideoInfo) -> Result<(u64, f64), AppErr
     let duration = probe.format.duration.as_deref().and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value > 0.0)
         .ok_or_else(|| AppError::new("EXPORT_DURATION_INVALID", "The exported MP4 duration could not be verified."))?;
-    if (duration - source.duration_seconds).abs() > 0.75 {
-        return Err(AppError::new("EXPORT_DURATION_MISMATCH", "The exported MP4 duration differs from the source recording."));
+    if (duration - expected_seconds).abs() > (expected_seconds * 0.02).clamp(0.05, 0.75) {
+        return Err(AppError::new("EXPORT_DURATION_MISMATCH", "The exported MP4 duration differs from the edited programme."));
     }
     Ok((size, duration))
 }
@@ -595,13 +755,26 @@ fn render_worker(
         };
         save_render_plan(&request, ass_path.is_some())?;
         update_render_run(&project, &run_id, "rendering", 1, 0, None, None);
-        let filters = render_filter(&request, ass_path.as_deref());
+        let edited_seconds = edited_duration_ms(&request.timeline) as f64 / 1000.0;
+        let (graph, has_audio) = program_filter_graph(
+            &request.timeline,
+            request.video.width,
+            request.video.height,
+            request.video.audio_present,
+            ass_path.as_deref(),
+            &request.subtitle_shaping,
+        )?;
         let partial = request.output_dir.join(format!("{run_id}.partial.mp4"));
         let mut command = Command::new("ffmpeg");
         command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]).arg(&request.recording_path)
-            .args(["-map", "0:v:0", "-map", "0:a?", "-vf", &filters,
-                "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            .args(["-filter_complex", &graph, "-map", "[vout]"]);
+        if has_audio {
+            command.args(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]);
+        } else {
+            command.arg("-an");
+        }
+        command.args(["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-fps_mode", "cfr", "-movflags", "+faststart",
                 "-progress", "pipe:1", "-stats_period", "0.5"])
             .arg(&partial);
         detach_child_stdin(&mut command);
@@ -649,7 +822,7 @@ fn render_worker(
             let Ok(line) = line else { break; };
             if let Some(value) = line.strip_prefix("out_time_ms=") {
                 if let Some(ms) = parse_progress_time(value) {
-                    let progress = ((ms as f64 / (request.video.duration_seconds * 1000.0)) * 90.0)
+                    let progress = ((ms as f64 / (edited_seconds * 1000.0)) * 90.0)
                         .floor().clamp(1.0, 90.0) as u8;
                     if progress > last_progress {
                         last_progress = progress;
@@ -670,7 +843,7 @@ fn render_worker(
             return Err(AppError::new("FFMPEG_EXPORT_FAILED", format!("FFmpeg could not complete the export. {detail}")));
         }
         update_render_run(&project, &run_id, "validating", 92, 0, None, None);
-        let (size, _) = validate_output(&partial, &request.video)?;
+        let (size, _) = validate_output(&partial, &request.video, edited_seconds)?;
         if request.output_path.exists() {
             let _ = fs::remove_file(&partial);
             return Err(AppError::new("EXPORT_ALREADY_EXISTS", "An export already exists at the selected destination."));
@@ -717,9 +890,9 @@ pub fn start_render(recording_id: String, expected_revision: u64, state: State<'
     let zoom_count = active_zoom_segments(&request.timeline).len();
     let annotation_count = request.timeline.annotations.len();
     connection.execute(
-        "INSERT INTO render_runs (id, recording_id, timeline_id, timeline_revision, output_file_name, output_path, status, progress, created_at_ms, duration_seconds, renderer_version, has_audio, annotation_count, active_zoom_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'preparing', 0, ?7, ?8, ?9, ?10, ?11, ?12)",
-        params![run_id, recording_id, timeline_id, expected_revision as i64, output_file_name, request.output_path.to_string_lossy().to_string(), now_ms() as i64, request.video.duration_seconds, request.ffmpeg_version, request.video.audio_present as i64, annotation_count as i64, zoom_count as i64]
+        "INSERT INTO render_runs (id, recording_id, timeline_id, timeline_revision, output_file_name, output_path, status, progress, created_at_ms, duration_seconds, renderer_version, has_audio, annotation_count, active_zoom_count, width, height)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'preparing', 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![run_id, recording_id, timeline_id, expected_revision as i64, output_file_name, request.output_path.to_string_lossy().to_string(), now_ms() as i64, edited_duration_ms(&request.timeline) as f64 / 1000.0, request.ffmpeg_version, request.video.audio_present as i64, annotation_count as i64, zoom_count as i64, request.video.width as i64, request.video.height as i64]
     ).map_err(|_| AppError::new("RENDER_DATABASE_ERROR", "The export run could not be added to the project history."))?;
     let token = Arc::new(AtomicBool::new(false));
     let registry = Arc::clone(&state.render_cancellations);
@@ -743,7 +916,7 @@ pub fn get_render_status(run_id: String, state: State<'_, AppState>) -> Result<R
         .as_ref().cloned().ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project to inspect export status."))?;
     ensure_render_table(&project)?;
     db_connection(&project)?.query_row(
-        "SELECT id, recording_id, timeline_id, timeline_revision, status, progress, output_file_name, output_path, output_size_bytes, duration_seconds, error_code, renderer_version, has_audio, annotation_count, active_zoom_count FROM render_runs WHERE id=?1",
+        "SELECT id, recording_id, timeline_id, timeline_revision, status, progress, output_file_name, output_path, output_size_bytes, duration_seconds, error_code, renderer_version, has_audio, annotation_count, active_zoom_count, width, height FROM render_runs WHERE id=?1",
         params![run_id],
         render_status_from_row
     ).map_err(|_| AppError::new("RENDER_RUN_NOT_FOUND", "The requested export run could not be found in the active project."))
@@ -761,7 +934,7 @@ pub fn list_render_history(recording_id: String, state: State<'_, AppState>) -> 
     ensure_render_table(&project)?;
     let connection = db_connection(&project)?;
     let mut statement = connection.prepare(
-        "SELECT id, recording_id, timeline_id, timeline_revision, status, progress, output_file_name, output_path, output_size_bytes, duration_seconds, error_code, renderer_version, has_audio, annotation_count, active_zoom_count FROM render_runs WHERE recording_id=?1 ORDER BY created_at_ms DESC LIMIT 20"
+        "SELECT id, recording_id, timeline_id, timeline_revision, status, progress, output_file_name, output_path, output_size_bytes, duration_seconds, error_code, renderer_version, has_audio, annotation_count, active_zoom_count, width, height FROM render_runs WHERE recording_id=?1 ORDER BY created_at_ms DESC LIMIT 20"
     ).map_err(|_| AppError::new("RENDER_DATABASE_ERROR", "The export history could not be loaded."))?;
     let rows = statement.query_map(params![recording_id], render_status_from_row)
         .map_err(|_| AppError::new("RENDER_DATABASE_ERROR", "The export history could not be loaded."))?;
@@ -830,6 +1003,86 @@ pub fn cancel_render(run_id: String, state: State<'_, AppState>) -> Result<(), A
     Ok(())
 }
 
+/// Resolve the folder to reveal for a completed export, without opening anything.
+/// The stored path must be a real file directly inside this project's exports
+/// folder; anything else (missing file, foreign path, unfinished run) is an
+/// error with a user-facing code. Kept separate from the OS call so the safety
+/// checks are unit-testable.
+fn resolve_export_folder(
+    project_dir: &Path,
+    stored_path: &str,
+    status: &str,
+) -> Result<PathBuf, AppError> {
+    if status != "completed" {
+        return Err(AppError::new(
+            "EXPORT_NOT_COMPLETED",
+            "Only a completed export can be opened. This export has not finished successfully.",
+        ));
+    }
+    let canonical = Path::new(stored_path).canonicalize().map_err(|_| {
+        AppError::new(
+            "EXPORT_OUTPUT_MISSING",
+            format!("The exported file is no longer on disk ({stored_path}). Export again to recreate it."),
+        )
+    })?;
+    if !canonical.is_file() {
+        return Err(AppError::new(
+            "EXPORT_OUTPUT_MISSING",
+            format!("The exported file is no longer on disk ({stored_path}). Export again to recreate it."),
+        ));
+    }
+    let exports_root = project_dir.join("exports").canonicalize().map_err(|_| {
+        AppError::new("EXPORT_FOLDER_UNAVAILABLE", "The project's exports folder is unavailable.")
+    })?;
+    let parent = canonical.parent().ok_or_else(|| {
+        AppError::new("EXPORT_PATH_INVALID", "The exported file has no containing folder.")
+    })?;
+    if parent != exports_root {
+        return Err(AppError::new(
+            "EXPORT_PATH_INVALID",
+            "The exported file is outside this project's exports folder.",
+        ));
+    }
+    Ok(parent.to_path_buf())
+}
+
+/// Open the containing folder of a completed export in the OS file manager.
+/// The run is looked up in export history (never a client-supplied path), the
+/// folder is validated by `resolve_export_folder`, and the opener is spawned
+/// with the folder as a single argv entry — no shell, no string concatenation.
+#[tauri::command]
+pub fn open_export_folder(run_id: String, state: State<'_, AppState>) -> Result<(), AppError> {
+    if run_id.len() < 3 || run_id.len() > 100 || !run_id.starts_with('r') ||
+        !run_id.chars().all(|c| c == 'r' || c == '-' || c.is_ascii_digit()) {
+        return Err(AppError::new("INVALID_RENDER_RUN_ID", "The export run identifier is invalid."));
+    }
+    let project = state.active_project.lock().map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is unavailable."))?
+        .as_ref().cloned().ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project before opening an export folder."))?;
+    ensure_render_table(&project)?;
+    let (stored_path, status): (String, String) = db_connection(&project)?.query_row(
+        "SELECT output_path, status FROM render_runs WHERE id=?1",
+        params![run_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|_| AppError::new("RENDER_RUN_NOT_FOUND", "This export run could not be found in the project's export history."))?;
+    let folder = resolve_export_folder(&project, &stored_path, &status)?;
+    #[cfg(unix)]
+    {
+        Command::new("xdg-open")
+            .arg(&folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| AppError::new("EXPORT_FOLDER_OPEN_FAILED", "The file manager could not be started to open the exports folder."))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        Err(AppError::new("EXPORT_FOLDER_UNSUPPORTED", "Opening the exports folder is not supported on this platform."))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,6 +1094,138 @@ mod tests {
             rationale: "Focus the primary control.".into(), evidence_frame_ids: vec!["frame-000".into()],
             origin: "ai".into(), approval_status: status.into(), transition_duration_ms: 250,
         }
+    }
+
+    fn document(video_track: Vec<timeline::VideoTrackItem>) -> timeline::TimelineDocument {
+        timeline::TimelineDocument {
+            schema_version: 3, timeline_id: "t12345-77".into(), recording_id: "recording-1".into(),
+            source_file_name: "input.mp4".into(), source_duration_ms: 2_000,
+            source_analysis_run_id: "a12345-77".into(), revision: 1, created_at_ms: 1, updated_at_ms: 1,
+            status: "draft".into(), language: "en".into(), steps: vec![],
+            zoom_segments: vec![], annotations: vec![], caption_generation_version: 1,
+            frame_rate_num: 30, frame_rate_den: 1, video_track,
+        }
+    }
+
+    fn clip(id: &str, source_in_frame: u64, source_out_frame: u64) -> timeline::VideoTrackItem {
+        timeline::VideoTrackItem::Clip {
+            id: id.into(), source_in_frame, source_out_frame,
+        }
+    }
+
+    fn gap(id: &str, duration_frames: u64) -> timeline::VideoTrackItem {
+        timeline::VideoTrackItem::Gap { id: id.into(), duration_frames }
+    }
+
+    #[test]
+    fn edited_duration_and_render_plan_follow_track_order() {
+        let doc = document(vec![clip("a", 0, 15), gap("g", 15), clip("b", 45, 60)]);
+        // 0.5 s clip + 0.5 s gap + 0.5 s clip.
+        assert_eq!(edited_duration_ms(&doc), 1_500);
+        let plan = render_plan_segments(&doc);
+        assert_eq!(plan.len(), 3);
+        assert_eq!((plan[0].kind.as_str(), plan[0].edited_start_frame, plan[0].edited_end_frame), ("clip", 0, 15));
+        assert_eq!((plan[1].kind.as_str(), plan[1].edited_start_frame, plan[1].edited_end_frame), ("gap", 15, 30));
+        assert_eq!((plan[2].kind.as_str(), plan[2].edited_start_frame, plan[2].edited_end_frame), ("clip", 30, 45));
+        assert_eq!(plan[0].source_in_frame, Some(0));
+        assert_eq!(plan[2].source_out_frame, Some(60));
+        assert_eq!((plan[1].edited_start_ms, plan[2].edited_end_ms), (500, 1_500));
+    }
+
+    #[test]
+    fn filter_graph_trims_by_source_frame_and_joins_gaps_as_black_silence() {
+        let doc = document(vec![clip("a", 0, 15), gap("g", 15), clip("b", 45, 60)]);
+        let (graph, audio) = program_filter_graph(&doc, 320, 180, true, None, "not_required").unwrap();
+        assert!(audio);
+        assert!(graph.contains("trim=start_frame=0:end_frame=15"));
+        assert!(graph.contains("trim=start_frame=45:end_frame=60"));
+        assert!(graph.contains("color=c=black:s=320x180:r=30/1:d=0.500000"));
+        assert!(graph.contains("anullsrc=r=48000:cl=stereo,atrim=duration=0.500000"));
+        // Audio is cut over the same edited range as the matching clip.
+        assert!(graph.contains("[0:a]atrim=start=0.000000:end=0.500000"));
+        assert!(graph.contains("[0:a]atrim=start=1.500000:end=2.000000"));
+        assert!(graph.contains("concat=n=3:v=1:a=1[cv][ca]"));
+        assert!(graph.contains("[cv]format=yuv420p[vout]"));
+        assert!(graph.contains("[ca]anull[aout]"));
+
+        let (silent, audio) = program_filter_graph(&doc, 320, 180, false, None, "not_required").unwrap();
+        assert!(!audio);
+        assert!(silent.contains("concat=n=3:v=1:a=0[cv]"));
+        assert!(!silent.contains("[aout]"));
+    }
+
+    #[test]
+    fn filter_graph_rejects_an_empty_video_track() {
+        let error = program_filter_graph(&document(vec![]), 320, 180, false, None, "not_required").unwrap_err();
+        assert_eq!(error.code, "TIMELINE_VIDEO_TRACK_INVALID");
+    }
+
+    #[test]
+    fn ffmpeg_trims_concatenates_and_keeps_the_gap_black_and_silent() {
+        if Command::new("ffmpeg").arg("-version").output().is_err()
+            || Command::new("ffprobe").arg("-version").output().is_err()
+        {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("screenstory-trim-concat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let input = root.join("input.mp4");
+        // 2 s, 60 frames of moving test pattern with a tone, so removed audio is audible/measurable.
+        let generated = Command::new("ffmpeg")
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            ])
+            .arg(&input).output().unwrap();
+        assert!(generated.status.success(), "fixture generation failed: {}", String::from_utf8_lossy(&generated.stderr));
+
+        let doc = document(vec![clip("a", 0, 15), gap("g", 15), clip("b", 45, 60)]);
+        assert_eq!(edited_duration_ms(&doc), 1_500);
+        let (graph, audio) = program_filter_graph(&doc, 320, 180, true, None, "not_required").unwrap();
+        assert!(audio);
+        let output = root.join("edited.mp4");
+        let rendered = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&input)
+            .args(["-filter_complex", &graph, "-map", "[vout]", "-map", "[aout]",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-fps_mode", "cfr"])
+            .arg(&output).output().unwrap();
+        assert!(rendered.status.success(), "edited export failed: {}", String::from_utf8_lossy(&rendered.stderr));
+
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-count_frames", "-select_streams", "v:0",
+                "-show_entries", "stream=nb_read_frames", "-show_entries", "format=duration", "-of", "json"])
+            .arg(&output).output().unwrap();
+        assert!(probe.status.success(), "ffprobe failed on the edited export");
+        let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let frames = metadata["streams"][0]["nb_read_frames"].as_str().unwrap().parse::<u64>().unwrap();
+        let duration = metadata["format"]["duration"].as_str().unwrap().parse::<f64>().unwrap();
+        assert_eq!(frames, 45, "the edit must keep exactly 15 + 15 + 15 frames");
+        assert!((duration - 1.5).abs() < 0.1, "unexpected edited duration: {duration}");
+
+        // The middle 0.5 s is the gap: a decoded frame there must be black.
+        let frame = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-ss", "0.7", "-i"])
+            .arg(&output)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .output().unwrap();
+        assert!(frame.status.success());
+        assert!(!frame.stdout.is_empty(), "expected a decoded gap frame");
+        let brightest = frame.stdout.iter().copied().max().unwrap_or(0);
+        assert!(brightest < 24, "the removed-footage gap should be black, brightest sample: {brightest}");
+
+        // Audio survives across the cut and the gap (no dropouts), so the export is at least 1.4 s.
+        let audio_probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,duration", "-of", "json"])
+            .arg(&output).output().unwrap();
+        let audio_metadata: serde_json::Value = serde_json::from_slice(&audio_probe.stdout).unwrap();
+        assert_eq!(audio_metadata["streams"][0]["codec_name"], "aac");
+        let audio_duration: f64 = audio_metadata["streams"][0]["duration"].as_str().unwrap().parse().unwrap();
+        assert!(audio_duration >= 1.4, "audio must span the edited programme: {audio_duration}");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -901,6 +1286,82 @@ mod tests {
     }
 
     #[test]
+    fn export_folder_resolution_requires_a_completed_file_inside_exports() {
+        let root = std::env::temp_dir().join(format!("screenstory-export-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let exports = root.join("exports");
+        fs::create_dir_all(&exports).unwrap();
+        let file = exports.join("tutorial.mp4");
+        fs::write(&file, b"not really a video").unwrap();
+        let root = root.canonicalize().unwrap();
+        let file = root.join("exports").join("tutorial.mp4");
+
+        // Happy path: completed + real file directly inside exports/.
+        assert_eq!(
+            resolve_export_folder(&root, file.to_str().unwrap(), "completed").unwrap(),
+            root.join("exports")
+        );
+        // Unfinished or failed runs never open, even if a stray file exists.
+        for status in ["rendering", "failed", "cancelled", "validating"] {
+            assert_eq!(
+                resolve_export_folder(&root, file.to_str().unwrap(), status).unwrap_err().code,
+                "EXPORT_NOT_COMPLETED"
+            );
+        }
+        // Missing output is reported as missing, not opened.
+        let missing = root.join("exports").join("gone.mp4");
+        assert_eq!(
+            resolve_export_folder(&root, missing.to_str().unwrap(), "completed").unwrap_err().code,
+            "EXPORT_OUTPUT_MISSING"
+        );
+        // A completed record pointing outside exports/ (tampered or foreign) is refused.
+        let outside = root.join("tutorial.mp4");
+        fs::write(&outside, b"x").unwrap();
+        assert_eq!(
+            resolve_export_folder(&root, outside.to_str().unwrap(), "completed").unwrap_err().code,
+            "EXPORT_PATH_INVALID"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn render_table_upgrade_adds_resolution_columns_and_keeps_history() {
+        let root = std::env::temp_dir().join(format!("screenstory-render-table-upgrade-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // Recreate the pre-resolution schema exactly as older builds shipped it.
+        {
+            let connection = db_connection(&root).unwrap();
+            connection.execute_batch(
+                "CREATE TABLE render_runs (
+                    id TEXT PRIMARY KEY, recording_id TEXT NOT NULL, timeline_id TEXT NOT NULL,
+                    timeline_revision INTEGER NOT NULL, output_file_name TEXT NOT NULL,
+                    output_path TEXT NOT NULL, status TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL, duration_seconds REAL NOT NULL,
+                    output_size_bytes INTEGER NOT NULL DEFAULT 0, error_code TEXT,
+                    renderer_version TEXT NOT NULL, has_audio INTEGER NOT NULL DEFAULT 0,
+                    annotation_count INTEGER NOT NULL DEFAULT 0, active_zoom_count INTEGER NOT NULL DEFAULT 0
+                );"
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO render_runs (id, recording_id, timeline_id, timeline_revision, output_file_name, output_path, status, progress, created_at_ms, duration_seconds, renderer_version)
+                 VALUES ('r1-old', 'rec-1', 't-1', 1, 'old.mp4', '/tmp/old.mp4', 'completed', 100, 1, 2.0, 'ffmpeg')",
+                [],
+            ).unwrap();
+        }
+        ensure_render_table(&root).unwrap();
+        // Idempotent: a second call must not fail or duplicate columns.
+        ensure_render_table(&root).unwrap();
+        let connection = db_connection(&root).unwrap();
+        let (width, height, status): (i64, i64, String) = connection.query_row(
+            "SELECT width, height, status FROM render_runs WHERE id='r1-old'", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!((width, height), (0, 0));
+        assert_eq!(status, "completed");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn ffmpeg_progress_time_and_frame_rate_are_parsed() {
         assert_eq!(parse_progress_time("12000000"), Some(12000));
         assert!((parse_frame_rate("30000/1001").unwrap() - 29.97002997).abs() < 0.0001);
@@ -923,7 +1384,7 @@ mod tests {
             ..zoom("accepted")
         };
         let doc = timeline::TimelineDocument {
-            schema_version: 2,
+            schema_version: 3,
             timeline_id: "t12345-77".into(),
             recording_id: "recording-1".into(),
             source_file_name: "input.mp4".into(),
@@ -953,6 +1414,13 @@ mod tests {
                 origin: "manual".into(),
             }],
             caption_generation_version: 1,
+            frame_rate_num: 30,
+            frame_rate_den: 1,
+            video_track: vec![timeline::VideoTrackItem::Clip {
+                id: "clip-1".into(),
+                source_in_frame: 0,
+                source_out_frame: 30,
+            }],
         };
         let ass_path = root.join("captions.ass");
         fs::write(&ass_path, generate_ass(&doc, 320, 180).unwrap()).unwrap();
@@ -996,7 +1464,7 @@ mod tests {
     #[test]
     fn ass_document_contains_positioned_and_timed_arabic_caption() {
         let document = timeline::TimelineDocument {
-            schema_version: 2, timeline_id: "t12345-77".into(), recording_id: "recording-1".into(),
+            schema_version: 3, timeline_id: "t12345-77".into(), recording_id: "recording-1".into(),
             source_file_name: "capture.mp4".into(), source_duration_ms: 10000,
             source_analysis_run_id: "a12345-77".into(), revision: 1, created_at_ms: 100, updated_at_ms: 100,
             status: "draft".into(), language: "ar".into(),
@@ -1011,6 +1479,13 @@ mod tests {
                 direction: "rtl".into(), origin: "manual".into(),
             }],
             caption_generation_version: 1,
+            frame_rate_num: 30,
+            frame_rate_den: 1,
+            video_track: vec![timeline::VideoTrackItem::Clip {
+                id: "clip-1".into(),
+                source_in_frame: 0,
+                source_out_frame: 300,
+            }],
         };
         let ass = generate_ass(&document, 1920, 1080).unwrap();
         assert!(ass.contains("PlayResX: 1920"));

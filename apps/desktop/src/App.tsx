@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -87,6 +87,12 @@ export default function App() {
   const [savedTimelineSignature, setSavedTimelineSignature] = useState<string | null>(null);
   const [renderStatus, setRenderStatus] = useState<RenderStatus | null>(null);
   const [renderBusy, setRenderBusy] = useState(false);
+  // The export that completed during this session and has not been dismissed.
+  // Only runs started here can set it, so reopening the editor on an old export
+  // shows the compact history strip instead of a fresh success panel.
+  const [exportCompletion, setExportCompletion] = useState<RenderStatus | null>(null);
+  const startedRenderRunId = useRef<string | null>(null);
+  const completionNotifiedForRun = useRef<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const saved = window.localStorage.getItem("screenstory-theme");
     return saved === "light" ? "light" : "dark";
@@ -245,12 +251,25 @@ export default function App() {
       .catch((reason) => setError(friendlyError(reason)));
   }, [activeAnalysis?.runId, activeAnalysis?.status, analysisDraft]);
 
+  // Record a polled/initial render status. A completion panel is raised exactly
+  // once per started run, and only for a backend-verified "completed" status
+  // that carries an output path (Rust converts missing files to "missing").
+  function observeRenderStatus(next: RenderStatus) {
+    setRenderStatus(next);
+    if (next.status === "completed" && next.outputPath
+      && next.runId === startedRenderRunId.current
+      && completionNotifiedForRun.current !== next.runId) {
+      completionNotifiedForRun.current = next.runId;
+      setExportCompletion(next);
+    }
+  }
+
   useEffect(() => {
     if (!renderStatus?.runId || ["completed", "failed", "cancelled", "interrupted", "missing"].includes(renderStatus.status)) return;
     const runId = renderStatus.runId;
     const timer = window.setInterval(() => {
       void invoke<RenderStatus>("get_render_status", { runId })
-        .then(setRenderStatus)
+        .then(observeRenderStatus)
         .catch((reason) => setError(friendlyError(reason)));
     }, 700);
     return () => window.clearInterval(timer);
@@ -321,7 +340,7 @@ export default function App() {
     setBusy(true); setError(null);
     try {
       const opened = await invoke<Project>("open_project", { projectId: project.id });
-      setActiveProject(opened); setActiveAnalysis(null); setAnalysisDraft(null); setTimeline(null); setSavedTimelineSignature(null); setRenderStatus(null); setNotice("Opened “" + opened.name + "”.");
+      setActiveProject(opened); setActiveAnalysis(null); setAnalysisDraft(null); setTimeline(null); setSavedTimelineSignature(null); setRenderStatus(null); setExportCompletion(null); setNotice("Opened “" + opened.name + "”.");
       await refreshProjects();
     } catch (reason) { setError(friendlyError(reason)); }
     finally { setBusy(false); }
@@ -360,7 +379,7 @@ export default function App() {
         setAnalysisDraft(null);
         setTimeline(null);
         setSavedTimelineSignature(null);
-        setRenderStatus(null);
+        setRenderStatus(null); setExportCompletion(null);
       }
       await refreshProjects();
       setNotice("Project “" + project.name + "” and its managed files were deleted.");
@@ -383,7 +402,7 @@ export default function App() {
         setTimeline(null);
         setSavedTimelineSignature(null);
       }
-      if (renderStatus?.recordingId === recording.id) setRenderStatus(null);
+      if (renderStatus?.recordingId === recording.id) { setRenderStatus(null); setExportCompletion(null); }
       await refreshProjects();
       setNotice("Recording “" + recording.fileName + "” and its managed data were deleted.");
     } catch (reason) { setError(friendlyError(reason)); }
@@ -485,7 +504,7 @@ export default function App() {
       setTimeline(created);
       setSavedTimelineSignature(JSON.stringify(created));
       setRecordings((current) => current.map((recording) => recording.id === created.recordingId ? { ...recording, hasTimeline: true } : recording));
-      setRenderStatus(null);
+      setRenderStatus(null); setExportCompletion(null);
       setNotice(null);
     } catch (reason) {
       const existing = recordings.find((recording) => recording.id === activeAnalysis.recordingId);
@@ -511,7 +530,7 @@ export default function App() {
         setRecordings((current) => current.map((item) => item.id === recording.id ? { ...item, hasTimeline: false } : item));
         setTimeline(null);
         setSavedTimelineSignature(null);
-        setRenderStatus(null);
+        setRenderStatus(null); setExportCompletion(null);
         setNotice("The timeline index does not contain a saved timeline for this recording. Re-run analysis and create a new editable timeline.");
       } else {
         setTimeline(opened);
@@ -550,7 +569,7 @@ export default function App() {
       setError("Save your changes before exporting.");
       return;
     }
-    setRenderBusy(true); setError(null); setNotice(null);
+    setRenderBusy(true); setError(null); setNotice(null); setExportCompletion(null);
     try {
       if (!await ensureRuntimeDependency("ffmpeg-export")) return;
       const activeZooms = timeline.zoomSegments.some((zoom) =>
@@ -570,8 +589,10 @@ export default function App() {
         recordingId: timeline.recordingId,
         expectedRevision: timeline.revision,
       });
+      startedRenderRunId.current = started.runId;
+      completionNotifiedForRun.current = null;
       const initial = await invoke<RenderStatus>("get_render_status", { runId: started.runId });
-      setRenderStatus(initial);
+      observeRenderStatus(initial);
       setNotice(null);
     } catch (reason) { setError(friendlyError(reason)); }
     finally { setRenderBusy(false); }
@@ -582,10 +603,15 @@ export default function App() {
     try {
       await invoke("cancel_render", { runId: renderStatus.runId });
       const next = await invoke<RenderStatus>("get_render_status", { runId: renderStatus.runId });
-      setRenderStatus(next);
+      observeRenderStatus(next);
       setNotice("Export cancellation requested. The source recording and saved timeline remain unchanged.");
     } catch (reason) { setError(friendlyError(reason)); }
     finally { setRenderBusy(false); }
+  }
+  async function openExportFolder(runId: string) {
+    try {
+      await invoke("open_export_folder", { runId });
+    } catch (reason) { setError(friendlyError(reason)); }
   }
 
   async function startRecording() {
@@ -688,6 +714,9 @@ export default function App() {
                 dirty={timelineDirty}
                 saving={timelineBusy}
                 renderStatus={renderStatus}
+                exportCompletion={exportCompletion}
+                onDismissExportCompletion={() => setExportCompletion(null)}
+                onOpenExportFolder={(runId) => void openExportFolder(runId)}
                 exportBusy={renderBusy}
                 exportBlockedReason={exportBlockedReason}
                 onSave={() => void saveTimeline()}
@@ -736,7 +765,18 @@ export default function App() {
             </section>
           )}
           {error && <div className="alert error" role="alert">{error}</div>}
-          {notice && <div className="alert success" role="status">{notice}</div>}
+          {exportCompletion && (
+            <div className="alert success export-completion-alert" role="status">
+              <span>
+                <strong>Export completed successfully.</strong>{" "}
+                <code title={exportCompletion.outputPath ?? undefined}>{exportCompletion.outputFileName}</code>
+                {exportCompletion.outputPath ? " · saved to " + exportCompletion.outputPath : ""}
+              </span>
+              <button type="button" className="secondary-button compact" onClick={() => void openExportFolder(exportCompletion.runId)}>Open folder</button>
+              <button type="button" className="text-button" onClick={() => setExportCompletion(null)}>Dismiss</button>
+            </div>
+          )}
+          {!exportCompletion && notice && <div className="alert success" role="status">{notice}</div>}
           {installingDependency && <section className="dependency-install-progress" role="status">
             <strong>Installing {dependencies?.dependencies.find((item) => item.id === installingDependency)?.feature ?? "system dependency"}</strong>
             <p>Follow the administrator authentication prompt. Screenstory will verify the capability after APT finishes.</p>
@@ -807,15 +847,18 @@ export default function App() {
               </section>
 
               <section className="recordings-card"><div className="section-heading"><div><span className="eyebrow">RECORDINGS</span><h2>Your videos</h2></div><span className="count-pill">{recordings.length}</span></div>
-                {recordings.length === 0 ? <div className="recordings-empty"><span className="empty-video-icon">▹</span><strong>No recordings yet</strong><p>Your saved desktop recordings will appear here.</p></div>
+                {loading ? <div className="recordings-empty" role="status"><span className="empty-video-icon">…</span><strong>Loading recordings…</strong><p>Reading the recordings saved with this project.</p></div>
+                  : recordings.length === 0 ? <div className="recordings-empty"><span className="empty-video-icon">▹</span><strong>No recordings yet</strong><p>Your saved desktop recordings will appear here.</p></div>
                   : <div className="recording-list">{recordings.map((recording) => <div className="recording-row" key={recording.id}>
-                    <div className="recording-file-icon">MP4</div>
-                    <div className="recording-details"><strong>{recording.fileName}</strong><span>{formatDate(recording.createdAt)} · {formatDuration(recording.durationSeconds)}{recording.captureSourceName ? " · " + recording.captureSourceName : ""}</span></div>
-                    {recording.hasTimeline
-                      ? <button className="primary-button compact" onClick={() => void openTimeline(recording)} disabled={timelineBusy || busy}>Open editor</button>
-                      : <span className="timeline-missing" title="Analyze the recording with AI to create an editable timeline.">Not analyzed yet</span>}
-                    <button className="analysis-button" onClick={() => void startAnalysis(recording)} disabled={analysisBusy || busy || capture.isRecording || analysisRunning}>{recording.hasTimeline ? "Analyze again" : "Analyze with AI"}</button>
-                    <button className="delete-recording-button" onClick={() => void deleteRecording(recording)} disabled={busy || capture.isRecording || renderInProgress} aria-label={"Delete recording " + recording.fileName} title="Delete recording and its related data">Delete</button>
+                    <div className="recording-file-icon" aria-hidden="true">MP4</div>
+                    <div className="recording-details"><strong title={recording.fileName}>{recording.fileName}</strong><span>{formatDate(recording.createdAt)} · {formatDuration(recording.durationSeconds)}{recording.captureSourceName ? " · " + recording.captureSourceName : ""}</span></div>
+                    <div className="recording-actions">
+                      {recording.hasTimeline
+                        ? <button className="primary-button compact" onClick={() => void openTimeline(recording)} disabled={timelineBusy || busy}>Open editor</button>
+                        : <span className="timeline-missing" title="Analyze the recording with AI to create an editable timeline.">Not analyzed yet</span>}
+                      <button className="analysis-button" onClick={() => void startAnalysis(recording)} disabled={analysisBusy || busy || capture.isRecording || analysisRunning}>{recording.hasTimeline ? "Analyze again" : "Analyze with AI"}</button>
+                      <button className="delete-recording-button" onClick={() => void deleteRecording(recording)} disabled={busy || capture.isRecording || renderInProgress} aria-label={"Delete recording " + recording.fileName} title="Delete recording and its related data">Delete</button>
+                    </div>
                   </div>)}</div>}
               </section>
 

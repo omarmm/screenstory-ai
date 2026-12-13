@@ -38,6 +38,50 @@ pub struct TimelineDocument {
     pub annotations: Vec<TimelineAnnotation>,
     #[serde(default)]
     pub caption_generation_version: u32,
+    /// Exact source frame rate. Cut points are stored as frame indices, so this
+    /// rational pair is part of the edit model and must never be approximated.
+    #[serde(default = "default_frame_rate_num")]
+    pub frame_rate_num: u32,
+    #[serde(default = "default_frame_rate_den")]
+    pub frame_rate_den: u32,
+    /// Ordered non-destructive video track: source-frame clips plus explicit gaps.
+    #[serde(default)]
+    pub video_track: Vec<VideoTrackItem>,
+}
+
+fn default_frame_rate_num() -> u32 { 30 }
+fn default_frame_rate_den() -> u32 { 1 }
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum VideoTrackItem {
+    Clip {
+        id: String,
+        #[serde(rename = "sourceInFrame")]
+        source_in_frame: u64,
+        #[serde(rename = "sourceOutFrame")]
+        source_out_frame: u64,
+    },
+    Gap {
+        id: String,
+        #[serde(rename = "durationFrames")]
+        duration_frames: u64,
+    },
+}
+
+impl VideoTrackItem {
+    pub(super) fn id(&self) -> &str {
+        match self {
+            Self::Clip { id, .. } | Self::Gap { id, .. } => id,
+        }
+    }
+
+    pub(super) fn frames(&self) -> u64 {
+        match self {
+            Self::Clip { source_in_frame, source_out_frame, .. } => source_out_frame.saturating_sub(*source_in_frame),
+            Self::Gap { duration_frames, .. } => *duration_frames,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -206,14 +250,74 @@ fn known_frame_ids(manifest: &SourceManifest) -> HashSet<&str> {
     manifest.frames.iter().map(|frame| frame.id.as_str()).collect()
 }
 
+/// Edited milliseconds for an exact frame count. The single rounding step keeps
+/// the editor, preview and FFmpeg on the same integer frame grid.
+pub(super) fn frame_to_ms(frame: u64, num: u32, den: u32) -> u64 {
+    if num == 0 || den == 0 {
+        return 0;
+    }
+    let numerator = frame as u128 * 1000 * den as u128;
+    ((numerator + num as u128 / 2) / num as u128) as u64
+}
+
+/// Number of source frames covered by a duration. Rounded up so the initial full
+/// clip never loses the final partial frame.
+fn source_frame_count(duration_ms: u64, num: u32, den: u32) -> u64 {
+    if num == 0 || den == 0 {
+        return 1;
+    }
+    let numerator = duration_ms as u128 * num as u128;
+    let denominator = 1000_u128 * den as u128;
+    numerator.div_ceil(denominator).max(1) as u64
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a.max(1)
+}
+
+/// Parse FFprobe's rational frame rate (for example "30000/1001") without
+/// converting through floating point. This keeps cut points exact.
+fn frame_rate_rational(value: &str) -> Option<(u32, u32)> {
+    if let Some((numerator, denominator)) = value.split_once('/') {
+        let numerator = numerator.trim().parse::<u32>().ok()?;
+        let denominator = denominator.trim().parse::<u32>().ok()?;
+        if numerator == 0 || denominator == 0 {
+            return None;
+        }
+        let divisor = gcd(numerator, denominator);
+        return Some((numerator / divisor, denominator / divisor));
+    }
+    let rate = value.trim().parse::<f64>().ok()?;
+    if !rate.is_finite() || !(1.0..=120.0).contains(&rate) {
+        return None;
+    }
+    Some((rate.round() as u32, 1))
+}
+
 pub(super) fn validate_timeline(
     timeline: &TimelineDocument,
     manifest: &SourceManifest,
 ) -> Result<(), AppError> {
-    if timeline.schema_version != 2 {
+    if timeline.schema_version != 3 {
         return Err(AppError::new(
             "TIMELINE_SCHEMA_UNSUPPORTED",
             "This timeline uses an unsupported schema version.",
+        ));
+    }
+    let frame_rate = timeline.frame_rate_num as f64 / timeline.frame_rate_den as f64;
+    if timeline.frame_rate_num == 0
+        || timeline.frame_rate_den == 0
+        || !frame_rate.is_finite()
+        || !(1.0..=120.0).contains(&frame_rate)
+    {
+        return Err(AppError::new(
+            "TIMELINE_FRAME_RATE_INVALID",
+            "The timeline frame rate is invalid or unsupported.",
         ));
     }
     if !valid_timeline_id(&timeline.timeline_id)
@@ -238,6 +342,71 @@ pub(super) fn validate_timeline(
             "The timeline metadata does not match its source recording and analysis.",
         ));
     }
+    if timeline.video_track.is_empty() || timeline.video_track.len() > 4_000 {
+        return Err(AppError::new(
+            "TIMELINE_VIDEO_TRACK_INVALID",
+            "The video track must contain at least one clip and at most 4000 items.",
+        ));
+    }
+    let source_frames = source_frame_count(
+        timeline.source_duration_ms,
+        timeline.frame_rate_num,
+        timeline.frame_rate_den,
+    );
+    let mut video_ids = HashSet::new();
+    let mut clip_count = 0_u64;
+    let mut total_frames = 0_u64;
+    for item in &timeline.video_track {
+        if item.id().trim().is_empty() || item.id().len() > 128 || !video_ids.insert(item.id()) {
+            return Err(AppError::new(
+                "TIMELINE_VIDEO_TRACK_INVALID",
+                "Every video clip and gap needs a unique non-empty identifier.",
+            ));
+        }
+        match item {
+            VideoTrackItem::Clip { source_in_frame, source_out_frame, .. } => {
+                if source_in_frame >= source_out_frame || *source_out_frame > source_frames {
+                    return Err(AppError::new(
+                        "TIMELINE_VIDEO_CLIP_INVALID",
+                        "A video clip refers to source frames outside the recording.",
+                    ));
+                }
+                clip_count += 1;
+            }
+            VideoTrackItem::Gap { duration_frames, .. } => {
+                if *duration_frames == 0 || *duration_frames > source_frames {
+                    return Err(AppError::new(
+                        "TIMELINE_VIDEO_GAP_INVALID",
+                        "A removed-footage gap has an invalid length.",
+                    ));
+                }
+            }
+        }
+        total_frames = total_frames.checked_add(item.frames()).ok_or_else(|| {
+            AppError::new(
+                "TIMELINE_VIDEO_TRACK_INVALID",
+                "The edited video track is too long.",
+            )
+        })?;
+    }
+    if clip_count == 0 {
+        return Err(AppError::new(
+            "TIMELINE_VIDEO_TRACK_INVALID",
+            "The video track must keep at least one source clip.",
+        ));
+    }
+    if total_frames == 0 || total_frames > source_frames.saturating_mul(8) {
+        return Err(AppError::new(
+            "TIMELINE_VIDEO_TRACK_INVALID",
+            "The edited video track has an invalid or excessive duration.",
+        ));
+    }
+    let edited_duration_ms = frame_to_ms(
+        total_frames,
+        timeline.frame_rate_num,
+        timeline.frame_rate_den,
+    );
+
     if timeline.steps.is_empty() || timeline.steps.len() > 60 {
         return Err(AppError::new(
             "TIMELINE_STEPS_INVALID",
@@ -257,7 +426,7 @@ pub(super) fn validate_timeline(
             || step.description.trim().is_empty()
             || step.description.chars().count() > 1200
             || step.start_ms >= step.end_ms
-            || step.end_ms > timeline.source_duration_ms
+            || step.end_ms > edited_duration_ms
             || (index > 0 && step.start_ms < previous_end)
         {
             return Err(AppError::new(
@@ -308,7 +477,7 @@ pub(super) fn validate_timeline(
             || zoom.id.len() > 128
             || !zoom_ids.insert(zoom.id.as_str())
             || zoom.start_ms >= zoom.end_ms
-            || zoom.end_ms > timeline.source_duration_ms
+            || zoom.end_ms > edited_duration_ms
             || !zoom.x.is_finite()
             || !zoom.y.is_finite()
             || !zoom.width.is_finite()
@@ -373,7 +542,7 @@ pub(super) fn validate_timeline(
             || annotation.text.chars().any(|character| character.is_control() && character != '\n' && character != '\t')
             || !["ar", "en", "mixed"].contains(&annotation.language.as_str())
             || annotation.start_ms >= annotation.end_ms
-            || annotation.end_ms > timeline.source_duration_ms
+            || annotation.end_ms > edited_duration_ms
             || !annotation.x.is_finite()
             || !annotation.y.is_finite()
             || !annotation.max_width.is_finite()
@@ -398,25 +567,51 @@ pub(super) fn validate_timeline(
     Ok(())
 }
 
-fn migrate_v1_timeline(value: &mut Value) -> Result<bool, AppError> {
+/// Upgrades v1/v2 snapshots in memory to schema v3. A v2 timeline had no video
+/// track, which is exactly the same as one full-length clip from the recording,
+/// so the migration is lossless and never touches the original video.
+fn migrate_timeline(
+    value: &mut Value,
+    frame_rate_num: u32,
+    frame_rate_den: u32,
+) -> Result<bool, AppError> {
     let version = value.get("schemaVersion").and_then(Value::as_u64)
         .ok_or_else(|| AppError::new("TIMELINE_SCHEMA_UNSUPPORTED", "The timeline schema version is missing or invalid."))?;
-    if version == 2 {
+    if version == 3 {
         return Ok(false);
     }
-    if version != 1 {
+    if version != 1 && version != 2 {
         return Err(AppError::new("TIMELINE_SCHEMA_UNSUPPORTED", "This timeline uses an unsupported schema version."));
     }
-    value["schemaVersion"] = Value::from(2);
-    if let Some(zooms) = value.get_mut("zoomSegments").and_then(Value::as_array_mut) {
-        for zoom in zooms {
-            if zoom.get("transitionDurationMs").is_none() {
-                zoom["transitionDurationMs"] = Value::from(250);
+    if version == 1 {
+        value["schemaVersion"] = Value::from(2);
+        if let Some(zooms) = value.get_mut("zoomSegments").and_then(Value::as_array_mut) {
+            for zoom in zooms {
+                if zoom.get("transitionDurationMs").is_none() {
+                    zoom["transitionDurationMs"] = Value::from(250);
+                }
             }
         }
+        if value.get("annotations").is_none() {
+            value["annotations"] = Value::Array(Vec::new());
+        }
     }
-    if value.get("annotations").is_none() {
-        value["annotations"] = Value::Array(Vec::new());
+
+    value["schemaVersion"] = Value::from(3);
+    value["frameRateNum"] = Value::from(frame_rate_num.max(1));
+    value["frameRateDen"] = Value::from(frame_rate_den.max(1));
+    let has_track = value.get("videoTrack")
+        .and_then(Value::as_array)
+        .is_some_and(|track| !track.is_empty());
+    if !has_track {
+        let source_duration_ms = value.get("sourceDurationMs").and_then(Value::as_u64).unwrap_or(0);
+        let frames = source_frame_count(source_duration_ms, frame_rate_num.max(1), frame_rate_den.max(1));
+        value["videoTrack"] = serde_json::json!([{
+            "kind": "clip",
+            "id": "clip-1",
+            "sourceInFrame": 0,
+            "sourceOutFrame": frames,
+        }]);
     }
     Ok(true)
 }
@@ -652,11 +847,16 @@ pub fn create_timeline_from_draft(
         evidence_kind: Some(step.evidence_kind),
     }).collect::<Vec<_>>();
     let annotations = annotations_from_steps(&steps, &draft.language);
+    let (_, recording_path) = analysis::resolve_recording(&project_dir, &recording_id)?;
+    let video = super::render::probe_video(&recording_path)?;
+    let (frame_rate_num, frame_rate_den) = frame_rate_rational(&video.frame_rate)
+        .ok_or_else(|| AppError::new("VIDEO_FRAME_RATE_INVALID", "The source frame rate could not be determined for the video track."))?;
+    let source_frames = source_frame_count(manifest.source_duration_ms, frame_rate_num, frame_rate_den);
 
     let created_at_ms = now_ms();
     let timeline_id = format!("t{}-{}", created_at_ms, std::process::id());
     let timeline = TimelineDocument {
-        schema_version: 2,
+        schema_version: 3,
         timeline_id: timeline_id.clone(),
         recording_id: recording_id.clone(),
         source_file_name: source_file_name.clone(),
@@ -685,6 +885,13 @@ pub fn create_timeline_from_draft(
         }).collect(),
         annotations,
         caption_generation_version: 2,
+        frame_rate_num,
+        frame_rate_den,
+        video_track: vec![VideoTrackItem::Clip {
+            id: "clip-1".to_string(),
+            source_in_frame: 0,
+            source_out_frame: source_frames,
+        }],
     };
     validate_timeline(&timeline, &manifest)?;
     let relative_snapshot = format!("{}/revision-1.json", timeline_id);
@@ -702,7 +909,7 @@ pub fn create_timeline_from_draft(
     atomic_write(&snapshot_path, &bytes)?;
     connection.execute(
         "INSERT INTO timelines (timeline_id, recording_id, source_analysis_run_id, schema_version, current_revision, current_snapshot, created_at_ms, updated_at_ms)
-         VALUES (?1, ?2, ?3, 2, 1, ?4, ?5, ?5)",
+         VALUES (?1, ?2, ?3, 3, 1, ?4, ?5, ?5)",
         params![timeline_id, recording_id, run_id, relative_snapshot, created_at_ms as i64],
     ).map_err(|_| AppError::new("TIMELINE_DATABASE_ERROR", "The timeline snapshot was saved, but the project index could not be updated."))?;
     Ok(timeline)
@@ -749,7 +956,18 @@ pub fn get_timeline_for_recording(
     let raw = fs::read(&snapshot).map_err(|_| AppError::new("TIMELINE_NOT_FOUND", "The current timeline snapshot could not be read."))?;
     let mut value: Value = serde_json::from_slice(&raw)
         .map_err(|_| AppError::new("TIMELINE_SNAPSHOT_INVALID", "The current timeline snapshot is invalid."))?;
-    let migrated = migrate_v1_timeline(&mut value)?;
+    // Older snapshots have no frame rate. Probe the immutable source once so the
+    // migrated full-length clip begins on the real frame grid.
+    let version = value.get("schemaVersion").and_then(Value::as_u64).unwrap_or(0);
+    let (frame_rate_num, frame_rate_den) = if version < 3 {
+        let (_, recording_path) = analysis::resolve_recording(&project_dir, &recording_id)?;
+        let video = super::render::probe_video(&recording_path)?;
+        frame_rate_rational(&video.frame_rate)
+            .ok_or_else(|| AppError::new("VIDEO_FRAME_RATE_INVALID", "The source frame rate could not be determined while upgrading this timeline."))?
+    } else {
+        (30, 1)
+    };
+    let migrated = migrate_timeline(&mut value, frame_rate_num, frame_rate_den)?;
     let mut timeline: TimelineDocument = serde_json::from_value(value)
         .map_err(|_| AppError::new("TIMELINE_SNAPSHOT_INVALID", "The current timeline snapshot is invalid."))?;
     let mut updated = migrated;
@@ -768,7 +986,7 @@ pub fn get_timeline_for_recording(
         validate_timeline(&timeline, &manifest)?;
         atomic_write(&next_path, &bytes)?;
         let changed = connection.execute(
-            "UPDATE timelines SET schema_version=2, current_revision=?1, current_snapshot=?2, updated_at_ms=?3
+            "UPDATE timelines SET schema_version=3, current_revision=?1, current_snapshot=?2, updated_at_ms=?3
              WHERE timeline_id=?4 AND current_revision=?5",
             params![timeline.revision as i64, next_relative, timeline.updated_at_ms as i64, timeline_id, revision],
         ).map_err(|_| AppError::new("TIMELINE_DATABASE_ERROR", "The migrated timeline index could not be updated."))?;
@@ -856,7 +1074,7 @@ pub fn save_timeline(
     })?;
     atomic_write(&next_path, &bytes)?;
     let updated = connection.execute(
-        "UPDATE timelines SET schema_version=2, current_revision=?1, current_snapshot=?2, updated_at_ms=?3
+        "UPDATE timelines SET schema_version=3, current_revision=?1, current_snapshot=?2, updated_at_ms=?3
          WHERE timeline_id=?4 AND current_revision=?5",
         params![timeline.revision as i64, next_relative, timeline.updated_at_ms as i64, timeline.timeline_id, expected_revision as i64],
     ).map_err(|_| AppError::new("TIMELINE_DATABASE_ERROR", "The new timeline revision was written, but the project index could not be updated."))?;
@@ -888,7 +1106,7 @@ mod tests {
 
     fn example_timeline() -> TimelineDocument {
         TimelineDocument {
-            schema_version: 2,
+            schema_version: 3,
             timeline_id: "t12345-77".to_string(),
             recording_id: "capture.mp4".to_string(),
             source_file_name: "capture.mp4".to_string(),
@@ -913,6 +1131,13 @@ mod tests {
             zoom_segments: vec![],
             annotations: vec![],
             caption_generation_version: 1,
+            frame_rate_num: 30,
+            frame_rate_den: 1,
+            video_track: vec![VideoTrackItem::Clip {
+                id: "clip-1".to_string(),
+                source_in_frame: 0,
+                source_out_frame: 300,
+            }],
         }
     }
 
@@ -1157,20 +1382,103 @@ mod tests {
     }
 
     #[test]
-    fn migrate_v1_timeline_adds_transition_defaults_and_annotations() {
+    fn migrate_v1_timeline_adds_transition_defaults_annotations_and_video_track() {
         let mut value = serde_json::json!({
             "schemaVersion": 1,
+            "sourceDurationMs": 10_000,
             "zoomSegments": [{
                 "id":"zoom-1", "startMs":0, "endMs":1000, "x":0.2, "y":0.2,
                 "width":0.4, "height":0.4, "targetScale":1.5, "rationale":"Focus",
                 "evidenceFrameIds":["frame-000"], "origin":"ai", "approvalStatus":"pending"
             }]
         });
-        let changed = migrate_v1_timeline(&mut value).unwrap();
+        let changed = migrate_timeline(&mut value, 30000, 1001).unwrap();
         assert!(changed);
-        assert_eq!(value["schemaVersion"], 2);
+        assert_eq!(value["schemaVersion"], 3);
+        assert_eq!(value["frameRateNum"], 30_000);
+        assert_eq!(value["frameRateDen"], 1_001);
         assert_eq!(value["zoomSegments"][0]["transitionDurationMs"], 250);
         assert_eq!(value["annotations"], serde_json::json!([]));
+        // 10_000 ms at 29.97 fps needs 300 frames (rounded up).
+        assert_eq!(value["videoTrack"][0]["kind"], "clip");
+        assert_eq!(value["videoTrack"][0]["sourceInFrame"], 0);
+        assert_eq!(value["videoTrack"][0]["sourceOutFrame"], 300);
+    }
+
+    #[test]
+    fn migrate_v2_timeline_adds_one_full_length_clip_without_changing_timing() {
+        let mut value = serde_json::json!({
+            "schemaVersion": 2,
+            "sourceDurationMs": 5_000,
+            "steps": [{"id":"step-1","startMs":0,"endMs":5_000}],
+            "annotations": [],
+        });
+        assert!(migrate_timeline(&mut value, 60, 1).unwrap());
+        assert_eq!(value["schemaVersion"], 3);
+        assert_eq!(value["videoTrack"], serde_json::json!([{
+            "kind": "clip", "id": "clip-1", "sourceInFrame": 0, "sourceOutFrame": 300,
+        }]));
+        assert_eq!(value["steps"][0]["endMs"], 5_000);
+        // Re-running the migration is a no-op.
+        assert!(!migrate_timeline(&mut value, 60, 1).unwrap());
+    }
+
+    #[test]
+    fn split_clips_and_gaps_form_a_valid_edited_programme() {
+        let mut timeline = example_timeline();
+        timeline.video_track = vec![
+            VideoTrackItem::Clip { id: "clip-a".into(), source_in_frame: 0, source_out_frame: 90 },
+            VideoTrackItem::Gap { id: "gap-a".into(), duration_frames: 30 },
+            VideoTrackItem::Clip { id: "clip-b".into(), source_in_frame: 150, source_out_frame: 300 },
+        ];
+        timeline.steps[0].end_ms = 1_000;
+        assert!(validate_timeline(&timeline, &example_manifest()).is_ok());
+        assert_eq!(frame_to_ms(210, 30, 1), 7_000);
+    }
+
+    #[test]
+    fn rejects_clip_outside_source_frames_and_empty_tracks() {
+        let mut timeline = example_timeline();
+        timeline.video_track[0] = VideoTrackItem::Clip {
+            id: "clip-1".into(), source_in_frame: 0, source_out_frame: 301,
+        };
+        assert_eq!(
+            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            "TIMELINE_VIDEO_CLIP_INVALID"
+        );
+        timeline.video_track.clear();
+        assert_eq!(
+            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            "TIMELINE_VIDEO_TRACK_INVALID"
+        );
+    }
+
+    #[test]
+    fn elements_cannot_extend_past_the_edited_duration() {
+        let mut timeline = example_timeline();
+        // A 10 s source trimmed to 5 s can't show a caption that ends at 8 s.
+        timeline.video_track = vec![VideoTrackItem::Clip {
+            id: "clip-1".into(), source_in_frame: 0, source_out_frame: 150,
+        }];
+        timeline.annotations.push(TimelineAnnotation {
+            id: "caption-1".into(), text: "Too late".into(), language: "en".into(),
+            start_ms: 4_000, end_ms: 8_000, x: 0.5, y: 0.92, max_width: 0.84,
+            font_size: 44, foreground: "#FFFFFF".into(), background: "#000000B3".into(),
+            alignment: "center".into(), direction: "ltr".into(), origin: "manual".into(),
+        });
+        assert_eq!(
+            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            "TIMELINE_ANNOTATION_INVALID"
+        );
+    }
+
+    #[test]
+    fn frame_rate_is_stored_as_an_exact_reduced_rational() {
+        assert_eq!(frame_rate_rational("30000/1001"), Some((30_000, 1_001)));
+        assert_eq!(frame_rate_rational("60/1"), Some((60, 1)));
+        assert_eq!(frame_rate_rational("0/0"), None);
+        assert_eq!(source_frame_count(10_000, 30_000, 1_001), 300);
+        assert_eq!(frame_to_ms(300, 30_000, 1_001), 10_010);
     }
 
     #[test]

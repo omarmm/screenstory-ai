@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "./App";
 import { open as openDirectoryDialog } from "@tauri-apps/plugin-dialog";
 
@@ -23,9 +23,11 @@ const project = { id: "p12345-123", name: "Demo project", createdAt: "1730000000
 const recording = { id: "recording-1", fileName: "recording-1.mp4", createdAt: "1730000000000", durationSeconds: 12, captureSourceName: "Entire desktop", hasTimeline: true };
 const captureSource = { id: "capture-test-display", name: "Entire desktop · 1920 × 1080", sourceType: "display", backend: "x11", width: 1920, height: 1080, isAvailable: true, isMinimized: false, appHint: null };
 const timeline = {
-  schemaVersion: 2, timelineId: "t12345-77", recordingId: "recording-1",
+  schemaVersion: 3, timelineId: "t12345-77", recordingId: "recording-1",
   sourceFileName: "recording-1.mp4", sourceDurationMs: 12000, sourceAnalysisRunId: "a12345-77",
   revision: 1, createdAtMs: 100, updatedAtMs: 100, status: "draft", language: "en",
+  frameRateNum: 30, frameRateDen: 1, captionGenerationVersion: 1,
+  videoTrack: [{ kind: "clip", id: "clip-1", sourceInFrame: 0, sourceOutFrame: 360 }],
   steps: [{
     id: "step-1", title: "Open settings", description: "Open the settings page.",
     startMs: 0, endMs: 1000, origin: "ai", evidenceFrameIds: ["frame-000"],
@@ -66,7 +68,9 @@ function standard(command: string) {
       outputPath: "/home/test/Videos/Screenstory/Projects/p12345-123/exports/tutorial.mp4",
       outputSizeBytes: 2 * 1024 * 1024, durationSeconds: 12, errorCode: null,
       rendererVersion: "ffmpeg test", hasAudio: true, annotationCount: 1, activeZoomCount: 1,
+      width: 1920, height: 1080,
     });
+    case "open_export_folder": return Promise.resolve(undefined);
     default: return Promise.reject(new Error("Unexpected command: " + command));
   }
 }
@@ -81,6 +85,30 @@ function withTimeline(document: object, onSave?: (payload: unknown) => void) {
     return standard(command);
   });
 }
+
+/** Like withTimeline, but get_render_status/list_render_history return fixed values (or a factory for polling sequences). */
+function withTimelineRender(document: object, renderStatus: object | (() => object), history: object[] = []) {
+  invoke.mockImplementation((command: string, _payload?: unknown) => {
+    if (command === "list_projects") return Promise.resolve([project]);
+    if (command === "get_active_project") return Promise.resolve(project);
+    if (command === "list_recordings") return Promise.resolve([recording]);
+    if (command === "get_timeline_for_recording") return Promise.resolve(document);
+    if (command === "save_timeline") return Promise.resolve({ ...document, revision: 2 });
+    if (command === "get_render_status") return Promise.resolve(typeof renderStatus === "function" ? (renderStatus as () => object)() : renderStatus);
+    if (command === "list_render_history") return Promise.resolve(history);
+    return standard(command);
+  });
+}
+
+const completedRender = {
+  runId: "r1730000000000-123", recordingId: "recording-1", timelineId: timeline.timelineId,
+  timelineRevision: timeline.revision, status: "completed", progress: 100,
+  outputFileName: "Screenstory-tutorial-r1730000000000-123.mp4",
+  outputPath: "/home/test/Videos/Screenstory/Projects/p12345-123/exports/tutorial.mp4",
+  outputSizeBytes: 2 * 1024 * 1024, durationSeconds: 12, errorCode: null,
+  rendererVersion: "ffmpeg test", hasAudio: true, annotationCount: 1, activeZoomCount: 1,
+  width: 1920, height: 1080,
+};
 async function openEditor() {
   const button = await screen.findByRole("button", { name: "Open editor" });
   await waitFor(() => expect(button).toBeEnabled());
@@ -349,7 +377,7 @@ describe("Screenstory desktop application", () => {
     expect(screen.getByRole("button", { name: "Step 1: Open settings" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /AI zoom pending 1\.5× at 00:01\.0/ })).toBeTruthy();
     expect(document.querySelectorAll("img.filmstrip-frame")).toHaveLength(2);
-    expect(screen.getByText(/Select a block on the timeline/)).toBeTruthy();
+    expect(screen.getByText(/No block selected\. Click a block on the timeline/)).toBeTruthy();
     // The step list is a separate panel, not the main workspace.
     expect(screen.queryByRole("textbox", { name: "Step 1 title" })).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: /Tutorial steps/ }));
@@ -398,6 +426,156 @@ describe("Screenstory desktop application", () => {
     expect(position.textContent).toBe("00:00.0 / 00:12.0");
   });
 
+  it("clears the selection from the timeline and inspector without deleting blocks", async () => {
+    withTimeline(timeline);
+    render(<App />);
+    await openEditor();
+
+    selectBlock("Step 1: Open settings");
+    expect(screen.getByRole("textbox", { name: "Step title" })).toBeTruthy();
+    // Creation actions stay available while an existing block is selected.
+    expect(screen.getByRole("button", { name: /Add zoom at playhead/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Add caption at playhead/ })).toBeTruthy();
+
+    // The clear-selection control is visible and accessible.
+    const clearButtons = screen.getAllByRole("button", { name: "Clear selection" });
+    expect(clearButtons.length).toBeGreaterThan(0);
+    fireEvent.click(clearButtons[0]);
+    expect(screen.queryByRole("textbox", { name: "Step title" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Step 1: Open settings" })).toBeTruthy();
+
+    // Escape inside a text field edits text and must not clear the selection.
+    selectBlock("Step 1: Open settings");
+    const titleField = screen.getByRole("textbox", { name: "Step title" });
+    titleField.focus();
+    fireEvent.keyDown(titleField, { key: "Escape" });
+    expect(screen.getByRole("textbox", { name: "Step title" })).toBeTruthy();
+
+    // Escape clears the selection but never deletes the block.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "Step title" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Step 1: Open settings" })).toBeTruthy();
+
+    // Clicking empty timeline space clears the selection and seeks to that point.
+    selectBlock("Step 1: Open settings");
+    const stepTrack = document.querySelector(".step-track") as HTMLElement;
+    fireEvent.pointerDown(stepTrack, { clientX: 200, button: 0 });
+    fireEvent.pointerUp(stepTrack, { clientX: 200, button: 0 });
+    expect(screen.queryByRole("textbox", { name: "Step title" })).toBeNull();
+    expect(screen.getByLabelText("Playback position").textContent).toBe("00:05.0 / 00:12.0");
+    expect(screen.getByRole("button", { name: "Step 1: Open settings" })).toBeTruthy();
+  });
+
+  it("opens an accessible context menu at the clicked time and inserts there, not at the playhead", async () => {
+    const saved: Array<{ timeline: typeof timeline }> = [];
+    withTimeline(timeline, (payload) => saved.push(payload as { timeline: typeof timeline }));
+    render(<App />);
+    await openEditor();
+
+    // Move the playhead to 2 s so a playhead-relative insertion would be wrong.
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.getByLabelText("Playback position").textContent).toBe("00:02.0 / 00:12.0");
+
+    // 40 px of scroll + 80 px of pointer = 3 s at the default 40 px per second.
+    const scroller = document.querySelector(".timeline-scroll") as HTMLDivElement;
+    Object.defineProperty(scroller, "scrollLeft", { value: 40, writable: true, configurable: true });
+    fireEvent.contextMenu(document.querySelector(".caption-track") as HTMLElement, { clientX: 80, clientY: 40, button: 2 });
+
+    const menu = screen.getByRole("menu", { name: "Timeline actions at 00:03.0" });
+    expect(menu).toBeTruthy();
+    // Markers are not part of the timeline schema, so no fake marker action is offered.
+    expect(within(menu).queryByRole("menuitem", { name: /marker/i })).toBeNull();
+    expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Add zoom here" }));
+
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Add caption here" }));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.getByLabelText("Playback position").textContent).toBe("00:02.0 / 00:12.0");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0].timeline.annotations).toEqual([expect.objectContaining({ startMs: 3000, endMs: 6000 })]);
+  });
+
+  it("adds a zoom at the clicked context-menu time instead of the playhead", async () => {
+    const saved: Array<{ timeline: typeof timeline }> = [];
+    withTimeline(timeline, (payload) => saved.push(payload as { timeline: typeof timeline }));
+    render(<App />);
+    await openEditor();
+
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    fireEvent.contextMenu(document.querySelector(".zoom-track") as HTMLElement, { clientX: 240, clientY: 40, button: 2 });
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Add zoom here" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    const created = saved[0].timeline.zoomSegments[saved[0].timeline.zoomSegments.length - 1];
+    expect(created).toMatchObject({ origin: "manual", approvalStatus: "accepted", startMs: 6000, endMs: 8000 });
+  });
+
+  it("preserves block selection on right-click and supports keyboard context-menu actions", async () => {
+    const manualZoom = { ...timeline.zoomSegments[0], id: "zoom-m", origin: "manual", approvalStatus: "accepted" as const, evidenceFrameIds: [] };
+    withTimeline({ ...timeline, zoomSegments: [manualZoom] });
+    render(<App />);
+    await openEditor();
+
+    const block = screen.getByRole("button", { name: /^Zoom 1\.5×/ });
+    fireEvent.contextMenu(block, { clientX: 60, clientY: 20, button: 2 });
+    expect(screen.getByLabelText("Zoom properties")).toBeTruthy();
+
+    const menu = screen.getByRole("menu", { name: /Timeline actions at/ });
+    const items = within(menu).getAllByRole("menuitem");
+    expect(document.activeElement).toBe(items[0]);
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(items[1]);
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    // Closing the menu does not clear the block selection.
+    expect(screen.getByLabelText("Zoom properties")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Zoom 1\.5×/ })).toBeTruthy();
+
+    fireEvent.contextMenu(block, { clientX: 60, clientY: 20, button: 2 });
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Delete selected item" }));
+    expect(screen.queryByRole("button", { name: /^Zoom 1\.5×/ })).toBeNull();
+    expect(screen.getByText("Unsaved changes")).toBeTruthy();
+  });
+
+  it("keeps recording actions grouped and exposes long filenames in full on hover", async () => {
+    const longName = "enterprise-onboarding-recording-with-a-very-long-descriptive-filename-2026-12-13.mp4";
+    invoke.mockImplementation((command: string) => {
+      if (command === "list_projects") return Promise.resolve([project]);
+      if (command === "get_active_project") return Promise.resolve(project);
+      if (command === "list_recordings") return Promise.resolve([{ ...recording, fileName: longName }]);
+      return standard(command);
+    });
+    render(<App />);
+
+    const name = await screen.findByTitle(longName);
+    expect(name.textContent).toBe(longName);
+    const row = name.closest(".recording-row");
+    expect(row?.querySelector(".recording-actions")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Open editor" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Delete recording " + longName })).toBeTruthy();
+  });
+
+  it("shows a loading state in the recordings card while recordings are read", async () => {
+    let resolveRecordings: (value: unknown) => void = () => undefined;
+    const pendingRecordings = new Promise((resolve) => { resolveRecordings = resolve; });
+    invoke.mockImplementation((command: string) => {
+      if (command === "list_projects") return Promise.resolve([project]);
+      if (command === "get_active_project") return Promise.resolve(project);
+      if (command === "list_recordings") return pendingRecordings;
+      return standard(command);
+    });
+    render(<App />);
+
+    const loadingCard = await screen.findByRole("status");
+    expect(loadingCard.textContent).toContain("Loading recordings");
+    resolveRecordings([{ ...recording, fileName: "loading-check.mp4" }]);
+    expect(await screen.findByTitle("loading-check.mp4")).toBeTruthy();
+    expect(screen.queryByText("Loading recordings…")).toBeNull();
+  });
+
   it("moves a zoom by dragging it on the timeline and persists the new timing", async () => {
     const saved: Array<{ timeline: typeof timeline }> = [];
     const manualZoom = { ...timeline.zoomSegments[0], id: "zoom-m", origin: "manual", approvalStatus: "accepted" as const, evidenceFrameIds: [] };
@@ -413,6 +591,96 @@ describe("Screenstory desktop application", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(saved).toHaveLength(1));
     expect(saved[0].timeline.zoomSegments[0]).toMatchObject({ startMs: 2000, endMs: 3500 });
+    rect.mockRestore();
+  });
+
+  it("splits the clip at the playhead, shows the new clip in the inspector and saves both source ranges", async () => {
+    const saved: Array<{ timeline: typeof timeline }> = [];
+    withTimeline(timeline, (payload) => saved.push(payload as { timeline: typeof timeline }));
+    render(<App />);
+    await openEditor();
+    selectBlock(/AI zoom pending/); // seeks the playhead to 00:01.0 (source frame 30)
+    fireEvent.click(screen.getByRole("button", { name: /^Split$/ }));
+    const inspector = screen.getByLabelText("Video clip properties");
+    expect(within(inspector).getByText(/Video clip 2/)).toBeTruthy();
+    expect(inspector.textContent).toContain("f30");
+    expect(screen.getByLabelText("Playback position").textContent).toBe("00:01.0 / 00:12.0");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0].timeline.videoTrack).toEqual([
+      { kind: "clip", id: "clip-1", sourceInFrame: 0, sourceOutFrame: 30 },
+      { kind: "clip", id: "clip-1-b", sourceInFrame: 30, sourceOutFrame: 360 },
+    ]);
+    // Splitting does not retime steps, zooms or captions.
+    expect(saved[0].timeline.steps).toEqual(timeline.steps);
+    expect(saved[0].timeline.zoomSegments).toEqual(timeline.zoomSegments);
+  });
+
+  it("undoes and redoes a split from the timeline toolbar", async () => {
+    withTimeline(timeline);
+    render(<App />);
+    await openEditor();
+    selectBlock(/AI zoom pending/);
+    fireEvent.click(screen.getByRole("button", { name: /^Split$/ }));
+    expect(screen.getByRole("button", { name: /Video clip 2:/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.queryByRole("button", { name: /Video clip 2:/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /Video clip 1:/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Redo" }));
+    expect(screen.getByRole("button", { name: /Video clip 2:/ })).toBeTruthy();
+  });
+
+  it("ripple-deletes a clip, closes the gap and drops elements whose footage is gone", async () => {
+    const saved: Array<{ timeline: typeof timeline }> = [];
+    withTimeline(timeline, (payload) => saved.push(payload as { timeline: typeof timeline }));
+    render(<App />);
+    await openEditor();
+    selectBlock(/AI zoom pending/);
+    fireEvent.click(screen.getByRole("button", { name: /^Split$/ }));
+    const inspector = screen.getByLabelText("Video clip properties");
+    fireEvent.click(within(inspector).getByRole("button", { name: "Ripple delete" }));
+    expect(screen.getByLabelText("Playback position").textContent).toContain("/ 00:01.0");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0].timeline.videoTrack).toEqual([{ kind: "clip", id: "clip-1", sourceInFrame: 0, sourceOutFrame: 30 }]);
+    // The step on the surviving first second stays; the zoom lived on removed footage.
+    expect(saved[0].timeline.steps.map((step) => step.id)).toEqual(["step-1"]);
+    expect(saved[0].timeline.zoomSegments).toEqual([]);
+  });
+
+  it("plain delete leaves an explicit gap with the same edited duration", async () => {
+    const saved: Array<{ timeline: typeof timeline }> = [];
+    withTimeline(timeline, (payload) => saved.push(payload as { timeline: typeof timeline }));
+    render(<App />);
+    await openEditor();
+    selectBlock(/AI zoom pending/);
+    fireEvent.click(screen.getByRole("button", { name: /^Split$/ }));
+    const inspector = screen.getByLabelText("Video clip properties");
+    fireEvent.click(within(inspector).getByRole("button", { name: "Delete (leave gap)" }));
+    expect(screen.getByLabelText("Playback position").textContent).toBe("00:01.0 / 00:12.0");
+    expect(screen.getByRole("button", { name: /Removed footage gap/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0].timeline.videoTrack).toEqual([
+      { kind: "clip", id: "clip-1", sourceInFrame: 0, sourceOutFrame: 30 },
+      { kind: "gap", id: "clip-1-b-gap", durationFrames: 330 },
+    ]);
+  });
+
+  it("trims a clip start by dragging its edge, snapping to whole frames", async () => {
+    const saved: Array<{ timeline: typeof timeline }> = [];
+    withTimeline(timeline, (payload) => saved.push(payload as { timeline: typeof timeline }));
+    const rect = vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, right: 480, bottom: 20, width: 480, height: 20, x: 0, y: 0, toJSON: () => ({}) });
+    render(<App />);
+    await openEditor();
+    const block = screen.getByRole("button", { name: /Video clip 1:/ });
+    // 40 px at the default 40 px/s is one second = 30 frames at 30 fps.
+    fireEvent.pointerDown(block, { clientX: 2, button: 0 });
+    fireEvent.pointerMove(block, { clientX: 42, button: 0 });
+    fireEvent.pointerUp(block, { clientX: 42, button: 0 });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0].timeline.videoTrack).toEqual([{ kind: "clip", id: "clip-1", sourceInFrame: 30, sourceOutFrame: 360 }]);
     rect.mockRestore();
   });
 
@@ -432,7 +700,9 @@ describe("Screenstory desktop application", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(saved).toHaveLength(1));
     const document = saved[0].timeline;
-    expect(document.schemaVersion).toBe(2);
+    expect(document.schemaVersion).toBe(3);
+    expect(document.frameRateNum).toBe(30);
+    expect(document.videoTrack).toEqual([{ kind: "clip", id: "clip-1", sourceInFrame: 0, sourceOutFrame: 360 }]);
     expect(document.zoomSegments[0]).toMatchObject({ approvalStatus: "accepted", transitionDurationMs: 250, x: 0.4, width: 0.4 });
     expect(document.annotations).toEqual([expect.objectContaining({
       text: "اضغط على الإعدادات", language: "mixed", direction: "auto", origin: "manual", startMs: 1000, endMs: 4000,
@@ -489,7 +759,7 @@ describe("Screenstory desktop application", () => {
     ]);
   });
 
-  it("exports only the saved timeline revision and shows the verified MP4 result", async () => {
+  it("exports only the saved timeline revision and shows a persistent verified completion panel exactly once", async () => {
     withTimeline(timeline);
     render(<App />);
     await openEditor();
@@ -498,9 +768,104 @@ describe("Screenstory desktop application", () => {
       recordingId: timeline.recordingId,
       expectedRevision: timeline.revision,
     }));
-    expect(await screen.findByText(/Export ready · 2\.0 MB · 1 zooms · 1 captions · with audio/)).toBeTruthy();
+    // Exactly one success heading, with filename, duration, resolution and size.
+    expect(await screen.findAllByText("Export completed successfully")).toHaveLength(1);
+    expect(screen.getByText("Screenstory-tutorial-r1730000000000-123.mp4")).toBeTruthy();
     expect(screen.getByText(/tutorial\.mp4/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Watch export" }));
+    expect(screen.getByText(/00:12\.0 · 1920 × 1080 · 2\.0 MB/)).toBeTruthy();
+    // The editor and timeline stay put behind the completion panel.
+    expect(screen.getByRole("region", { name: "Video preview" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Step 1: Open settings" })).toBeTruthy();
+    // Watch uses the in-app player over the Tauri asset protocol for the real path.
+    fireEvent.click(screen.getByRole("button", { name: "Watch video" }));
+    expect(screen.getByRole("dialog", { name: "Exported video" }).querySelector("video")?.getAttribute("src")).toMatch(/tutorial\.mp4$/);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    // Open folder goes through the Rust command keyed by run id, never a raw path.
+    fireEvent.click(screen.getByRole("button", { name: "Open folder" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_export_folder", { runId: "r1730000000000-123" }));
+    // Dismissing hides the fresh panel but keeps the compact last-export strip.
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss export completion" }));
+    await waitFor(() => expect(screen.queryByText("Export completed successfully")).toBeNull());
+    expect(screen.getByText(/Last export ready/)).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Video preview" })).toBeTruthy();
+  });
+
+  it("export again from the completion panel starts a new run without losing the timeline", async () => {
+    withTimeline(timeline);
+    render(<App />);
+    await openEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Export MP4" }));
+    expect(await screen.findByText("Export completed successfully")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Export again" }));
+    await waitFor(() => {
+      const starts = invoke.mock.calls.filter(([command]: unknown[]) => command === "start_render");
+      expect(starts).toHaveLength(2);
+    });
+    expect(await screen.findAllByText("Export completed successfully")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Step 1: Open settings" })).toBeTruthy();
+  });
+
+  it("shows preparing and validating phases instead of a generic exporting label", async () => {
+    withTimelineRender(timeline, { ...completedRender, status: "validating", progress: 92, outputPath: null });
+    render(<App />);
+    await openEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Export MP4" }));
+    expect(await screen.findByText("Validating export…")).toBeTruthy();
+    expect(screen.queryByText("Export completed successfully")).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel export" })).toBeTruthy();
+  });
+
+  it("does not claim success when the export fails validation", async () => {
+    withTimelineRender(timeline, {
+      ...completedRender, status: "failed", progress: 0, outputPath: null, errorCode: "EXPORT_OUTPUT_INVALID",
+    });
+    render(<App />);
+    await openEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Export MP4" }));
+    expect(await screen.findByText(/Export failed \(EXPORT_OUTPUT_INVALID\)/)).toBeTruthy();
+    expect(screen.getByText(/previous successful export was not deleted/)).toBeTruthy();
+    expect(screen.queryByText("Export completed successfully")).toBeNull();
+    expect(screen.getByRole("region", { name: "Video preview" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Export again" })).toBeTruthy();
+  });
+
+  it("reports the actual problem when the exported file is missing", async () => {
+    withTimelineRender(timeline, {
+      ...completedRender, status: "missing", progress: 100, outputPath: null, errorCode: "EXPORT_OUTPUT_MISSING",
+    });
+    render(<App />);
+    await openEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Export MP4" }));
+    expect(await screen.findByText(/no longer on disk \(EXPORT_OUTPUT_MISSING\)/)).toBeTruthy();
+    expect(screen.queryByText("Export completed successfully")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Watch video" })).toBeNull();
+  });
+
+  it("shows completion when polling observes the transition to completed", async () => {
+    let calls = 0;
+    withTimelineRender(timeline, () => {
+      calls += 1;
+      return calls < 2
+        ? { ...completedRender, status: "rendering", progress: 42, outputPath: null }
+        : completedRender;
+    });
+    render(<App />);
+    await openEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Export MP4" }));
+    expect(await screen.findByText("Exporting… 42%")).toBeTruthy();
+    expect(await screen.findAllByText("Export completed successfully", {}, { timeout: 4000 })).toHaveLength(1);
+  });
+
+  it("shows the latest history export as a compact strip, without a fresh success panel", async () => {
+    withTimelineRender(timeline, completedRender, [completedRender]);
+    render(<App />);
+    await openEditor();
+    expect(await screen.findByText(/Last export ready/)).toBeTruthy();
+    expect(screen.queryByText("Export completed successfully")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open folder" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_export_folder", { runId: "r1730000000000-123" }));
+    fireEvent.click(screen.getByRole("button", { name: "Watch video" }));
     expect(screen.getByRole("dialog", { name: "Exported video" }).querySelector("video")?.getAttribute("src")).toMatch(/tutorial\.mp4$/);
   });
 

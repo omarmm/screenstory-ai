@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { TimelineAnnotation, TimelineDocument, TimelineStep, TimelineZoom } from "../types";
 import { MIN_SEGMENT_MS, clamp, formatTimecode } from "./timelineMath";
 import type { Selection } from "./timelineMath";
+import { formatSourceFrame, frameToMs, itemFrames, trackWindows } from "./videoEdit";
 
 type Props = {
   timeline: TimelineDocument;
@@ -15,7 +16,10 @@ type Props = {
   onApplyCaptionStyleToAll: (style: Pick<TimelineAnnotation, "fontSize" | "foreground" | "background">) => void;
   onAddZoom: () => void;
   onAddCaption: () => void;
+  onSplit: () => void;
+  onDeleteVideo: (id: string, ripple: boolean) => void;
   onRemoveSelected: () => void;
+  onClearSelection: () => void;
   onShowTutorial: () => void;
 };
 
@@ -74,16 +78,91 @@ function TimingFields(props: { startMs: number; endMs: number; durationMs: numbe
   );
 }
 
+/**
+ * Creation actions stay visible for every inspector state, so selecting an
+ * existing block never hides the fastest way to add a zoom or caption.
+ */
+function CreateAtPlayhead(props: Pick<Props, "currentMs" | "disabled" | "selection" | "onAddZoom" | "onAddCaption" | "onClearSelection">) {
+  return (
+    <section className="inspector-create" aria-label="Create at playhead">
+      <div className="inspector-create-top">
+        <span className="inspector-create-time">Playhead · {formatTimecode(props.currentMs)}</span>
+        {props.selection && (
+          <button type="button" className="text-button inspector-clear" onClick={props.onClearSelection}>Clear selection</button>
+        )}
+      </div>
+      <div className="inspector-actions">
+        <button type="button" className="secondary-button compact" disabled={props.disabled} onClick={props.onAddZoom}>＋ Add zoom at playhead</button>
+        <button type="button" className="secondary-button compact" disabled={props.disabled} onClick={props.onAddCaption}>＋ Add caption at playhead</button>
+      </div>
+    </section>
+  );
+}
+
 export default function Inspector(props: Props) {
   const { timeline, selection, disabled } = props;
   const step = selection?.kind === "step" ? timeline.steps.find((item) => item.id === selection.id) : undefined;
   const zoom = selection?.kind === "zoom" ? timeline.zoomSegments.find((item) => item.id === selection.id) : undefined;
   const caption = selection?.kind === "caption" ? timeline.annotations.find((item) => item.id === selection.id) : undefined;
+  const video = selection?.kind === "video" ? timeline.videoTrack.find((item) => item.id === selection.id) : undefined;
+
+  if (video) {
+    const windows = trackWindows(timeline);
+    const window = windows.find((entry) => entry.item.id === video.id);
+    const startMs = window ? frameToMs(window.startFrame, timeline.frameRateNum, timeline.frameRateDen) : 0;
+    const endMs = window ? frameToMs(window.endFrame, timeline.frameRateNum, timeline.frameRateDen) : 0;
+    const clipNumber = video.kind === "clip"
+      ? windows.filter((entry) => entry.item.kind === "clip").findIndex((entry) => entry.item.id === video.id) + 1
+      : 0;
+    return (
+      <div className="inspector" aria-label="Video clip properties">
+        <CreateAtPlayhead {...props} />
+        <header className="inspector-header">
+          <span className="inspector-kind video">{video.kind === "clip" ? "Video clip " + clipNumber : "Removed footage"}</span>
+          <span className="inspector-origin">{video.kind === "clip" ? "Non-destructive edit" : "Gap left by delete"}</span>
+        </header>
+        <dl className="inspector-facts">
+          <dt>Edited</dt>
+          <dd>{formatTimecode(startMs)} – {formatTimecode(endMs)}</dd>
+          <dt>Duration</dt>
+          <dd>{formatTimecode(frameToMs(itemFrames(video), timeline.frameRateNum, timeline.frameRateDen))}</dd>
+          {video.kind === "clip" ? (
+            <>
+              <dt>Source in</dt>
+              <dd>{formatSourceFrame(timeline, video.sourceInFrame)}</dd>
+              <dt>Source out</dt>
+              <dd>{formatSourceFrame(timeline, video.sourceOutFrame)}</dd>
+            </>
+          ) : (
+            <>
+              <dt>Frames</dt>
+              <dd>{video.durationFrames}</dd>
+            </>
+          )}
+        </dl>
+        <p className="inspector-note">
+          {video.kind === "clip"
+            ? "Drag the clip edges on the Video track to trim frame-accurately. The original recording is never modified."
+            : "This gap keeps the timing of later footage. Ripple delete closes it and pulls later footage earlier."}
+        </p>
+        <div className="inspector-actions">
+          {video.kind === "clip" && (
+            <button type="button" className="secondary-button compact" disabled={disabled} onClick={props.onSplit}>Split at playhead</button>
+          )}
+          <button type="button" className="secondary-button compact" disabled={disabled}
+            onClick={() => props.onDeleteVideo(video.id, false)}>{video.kind === "clip" ? "Delete (leave gap)" : "Delete gap"}</button>
+          <button type="button" className="text-button danger-text" disabled={disabled}
+            onClick={() => props.onDeleteVideo(video.id, true)}>Ripple delete</button>
+        </div>
+      </div>
+    );
+  }
 
   if (step) {
     const index = timeline.steps.findIndex((item) => item.id === step.id);
     return (
       <div className="inspector" aria-label="Step properties">
+        <CreateAtPlayhead {...props} />
         <header className="inspector-header">
           <span className="inspector-kind step">Step {index + 1}</span>
           <span className="inspector-origin">{step.origin === "ai" ? "From AI analysis" : "Added by you"}</span>
@@ -112,6 +191,7 @@ export default function Inspector(props: Props) {
     const centerY = zoom.y + zoom.height / 2;
     return (
       <div className="inspector" aria-label="Zoom properties">
+        <CreateAtPlayhead {...props} />
         <header className="inspector-header">
           <span className="inspector-kind zoom">Zoom</span>
           <span className="inspector-origin">
@@ -157,16 +237,13 @@ export default function Inspector(props: Props) {
 
   return (
     <div className="inspector inspector-empty" aria-label="Inspector">
-      <p className="inspector-lead">Select a block on the timeline to edit it.</p>
-      <p className="inspector-note">Playhead at {formatTimecode(props.currentMs)}</p>
-      <div className="inspector-actions vertical">
-        <button type="button" className="secondary-button" disabled={disabled} onClick={props.onAddZoom}>＋ Add zoom at playhead</button>
-        <button type="button" className="secondary-button" disabled={disabled} onClick={props.onAddCaption}>＋ Add caption at playhead</button>
-      </div>
+      <p className="inspector-lead">No block selected. Click a block on the timeline to edit it, or click empty timeline space to clear the selection.</p>
+      <CreateAtPlayhead {...props} />
       <dl className="shortcut-list">
         <dt>Space</dt><dd>Play / pause</dd>
         <dt>← →</dt><dd>Seek 1 s (Shift: 5 s)</dd>
         <dt>+ −</dt><dd>Zoom the timeline</dd>
+        <dt>Escape</dt><dd>Clear the selection</dd>
         <dt>Delete</dt><dd>Remove selected zoom or caption</dd>
         <dt>Ctrl S</dt><dd>Save</dd>
       </dl>
@@ -181,6 +258,7 @@ function CaptionInspector(props: Props & { caption: TimelineAnnotation }) {
   const index = timeline.annotations.findIndex((item) => item.id === caption.id);
   return (
     <div className="inspector" aria-label="Caption properties">
+      <CreateAtPlayhead {...props} />
       <header className="inspector-header">
         <span className="inspector-kind caption">Caption {index + 1}</span>
         <span className="inspector-origin">{caption.origin === "ai" ? "Generated from a step" : "Added by you"}</span>

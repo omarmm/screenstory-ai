@@ -12,6 +12,10 @@ type Props = {
   currentMs: number;
   durationMs: number;
   playing: boolean;
+  /** The edit removed all footage at this point, so the programme is black here. */
+  inGap: boolean;
+  /** Source frame currently mapped to the edited playhead, or null in a gap. */
+  sourceFrame: number | null;
   /** When a zoom is selected and playback is paused, its region is shown on the full frame for editing. */
   editingZoom: TimelineZoom | null;
   onTogglePlay: () => void;
@@ -27,7 +31,7 @@ const CAPTION_ANCHOR: Record<string, string> = {
 };
 
 export default function VideoPreview(props: Props) {
-  const { videoRef, src, media, mediaError, timeline, currentMs, durationMs, playing, editingZoom } = props;
+  const { videoRef, src, media, mediaError, timeline, currentMs, durationMs, playing, inGap, sourceFrame, editingZoom } = props;
   const stageRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const [frameHeight, setFrameHeight] = useState(0);
@@ -91,6 +95,11 @@ export default function VideoPreview(props: Props) {
               />
             )}
           </div>
+          {inGap && (
+            <div className="preview-gap" aria-label="Removed footage gap">
+              <span>Removed footage</span>
+            </div>
+          )}
           {captions.map((caption) => (
             <div
               key={caption.id}
@@ -150,6 +159,8 @@ export default function VideoPreview(props: Props) {
         <span className="preview-time" aria-label="Playback position">
           <strong>{formatTimecode(currentMs)}</strong> / {formatTimecode(durationMs)}
         </span>
+        {sourceFrame !== null && <span className="preview-frame">source f{sourceFrame}</span>}
+        {inGap && <span className="preview-badge gap">Removed footage</span>}
         {view.scale > 1.001 && <span className="preview-badge">Zoom {view.scale.toFixed(2)}×</span>}
         {showRegionEditor && <span className="preview-badge">Editing zoom focus</span>}
         <span className="preview-spacer" />

@@ -1606,6 +1606,7 @@ pub fn run() {
             render::get_render_status,
             render::list_render_history,
             render::cancel_render,
+            render::open_export_folder,
             media::get_recording_media,
             media::get_filmstrip
         ])

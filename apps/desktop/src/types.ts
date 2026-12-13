@@ -29,6 +29,8 @@ export type RenderStatus = {
   progress: number; outputFileName: string; outputPath: string | null; outputSizeBytes: number;
   durationSeconds: number; errorCode: string | null; rendererVersion: string;
   hasAudio: boolean; annotationCount: number; activeZoomCount: number;
+  /** Output dimensions recorded by Rust (0 for exports made before they were stored). */
+  width: number; height: number;
 };
 export type TimelineStep = {
   id: string; title: string; description: string; startMs: number; endMs: number;
@@ -44,6 +46,14 @@ export type TimelineAnnotation = {
   x: number; y: number; maxWidth: number; fontSize: number; foreground: string; background: string;
   alignment: "left" | "center" | "right"; direction: "rtl" | "ltr" | "auto"; origin: "ai" | "manual";
 };
+/**
+ * One item on the non-destructive video track, in edited order. Clips reference
+ * source frames; gaps are black/silence that the user deliberately left behind.
+ * Frame indices are authoritative so cuts stay exact at any frame rate.
+ */
+export type VideoClip = { kind: "clip"; id: string; sourceInFrame: number; sourceOutFrame: number };
+export type VideoGap = { kind: "gap"; id: string; durationFrames: number };
+export type VideoTrackItem = VideoClip | VideoGap;
 export type TimelineDocument = {
   schemaVersion: number; timelineId: string; recordingId: string; sourceFileName: string;
   sourceDurationMs: number; sourceAnalysisRunId: string; revision: number;
@@ -52,6 +62,10 @@ export type TimelineDocument = {
   zoomSegments: TimelineZoom[];
   annotations: TimelineAnnotation[];
   captionGenerationVersion?: number;
+  /** Source frame rate as an exact fraction, e.g. 30/1 or 30000/1001. */
+  frameRateNum: number; frameRateDen: number;
+  /** Ordered, contiguous edited track: clips in source frame ranges plus explicit gaps. */
+  videoTrack: VideoTrackItem[];
 };
 
 export const TERMINAL_RENDER_STATES = ["completed", "failed", "cancelled", "interrupted", "missing"];
