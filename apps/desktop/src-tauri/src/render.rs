@@ -774,7 +774,7 @@ fn render_worker(
             command.arg("-an");
         }
         command.args(["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
-                "-fps_mode", "cfr", "-movflags", "+faststart",
+                "-vsync", "cfr", "-movflags", "+faststart",
                 "-progress", "pipe:1", "-stats_period", "0.5"])
             .arg(&partial);
         detach_child_stdin(&mut command);
@@ -1191,7 +1191,7 @@ mod tests {
             .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(&input)
             .args(["-filter_complex", &graph, "-map", "[vout]", "-map", "[aout]",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-fps_mode", "cfr"])
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-vsync", "cfr"])
             .arg(&output).output().unwrap();
         assert!(rendered.status.success(), "edited export failed: {}", String::from_utf8_lossy(&rendered.stderr));
 
