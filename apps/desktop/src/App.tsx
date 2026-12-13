@@ -2,12 +2,14 @@ import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open as openDirectoryDialog } from "@tauri-apps/plugin-dialog";
 
 type AppInfo = { name: string; version: string; runtime: string };
 type Dependency = { id: string; feature: string; status: "available" | "missing" | "unsupported" | "error"; version: string | null; impact: string; packages?: string[]; canInstall: boolean; remediation: string | null };
 type DependencyInstallEvent = { dependencyId: string; stream: string; line: string };
 type DependencyReport = { dependencies: Dependency[] };
 type Project = { id: string; name: string; createdAt: string; updatedAt: string; recordingsCount: number };
+type StorageLocation = { path: string; legacyPath: string };
 type Recording = {
   id: string; fileName: string; createdAt: string; durationSeconds: number;
   captureBackend?: string; captureSourceType?: string; captureSourceName?: string; hasTimeline: boolean;
@@ -111,6 +113,9 @@ export default function App() {
   const [clock, setClock] = useState(Date.now());
   const [projectName, setProjectName] = useState("");
   const [showCreate, setShowCreate] = useState(false);
+  const [showStorageSettings, setShowStorageSettings] = useState(false);
+  const [storageLocation, setStorageLocation] = useState<StorageLocation | null>(null);
+  const [storageBusy, setStorageBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -329,6 +334,33 @@ export default function App() {
     }, 1200);
     return () => window.clearInterval(timer);
   }, [capture.isRecording]);
+
+  async function openStorageSettings() {
+    setError(null);
+    setStorageBusy(true);
+    try {
+      const current = await invoke<StorageLocation>("get_storage_location");
+      setStorageLocation(current);
+      setShowStorageSettings(true);
+    } catch (reason) { setError(friendlyError(reason)); }
+    finally { setStorageBusy(false); }
+  }
+  async function chooseStorageLocation() {
+    setError(null);
+    try {
+      const selected = await openDirectoryDialog({
+        directory: true,
+        multiple: false,
+        title: "Choose where new Screenstory projects are stored",
+      });
+      if (typeof selected !== "string") return;
+      setStorageBusy(true);
+      const saved = await invoke<StorageLocation>("set_storage_location", { path: selected });
+      setStorageLocation(saved);
+      setNotice("New projects will be created in the selected folder. Existing projects were not moved.");
+    } catch (reason) { setError(friendlyError(reason)); }
+    finally { setStorageBusy(false); }
+  }
 
   async function createProject(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -741,6 +773,7 @@ export default function App() {
             aria-label={themeMode === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             onClick={() => setThemeMode((current) => current === "dark" ? "light" : "dark")}
           >{themeMode === "dark" ? "☀ Light mode" : "☾ Dark mode"}</button>
+          <button className="theme-toggle" type="button" onClick={() => void openStorageSettings()} disabled={storageBusy}>Storage location</button>
           <span className="version">{appInfo ? "v" + appInfo.version : "Starting…"}</span>
         </div>
       </header>
@@ -772,6 +805,23 @@ export default function App() {
               <p>{activeProject ? "Record your workflow. Your original video stays safely in this project." : "Capture your workflow locally, then turn it into a tutorial."}</p></div>
             {!activeProject && <button className="primary-button" onClick={() => setShowCreate(true)}>＋ New project</button>}
           </div>
+          {showStorageSettings && storageLocation && (
+            <section className="analysis-settings" aria-label="Storage location settings">
+              <div className="section-heading">
+                <div><span className="eyebrow">PROJECT STORAGE</span><h2>Storage location</h2></div>
+                <button className="text-button" type="button" onClick={() => setShowStorageSettings(false)}>Close</button>
+              </div>
+              <p>New projects will be created in this folder. Existing projects stay where they are and remain available in your project list.</p>
+              <div className="credential-form">
+                <strong>Current location for new projects</strong>
+                <code className="storage-path">{storageLocation.path}</code>
+                <button className="secondary-button" type="button" onClick={() => void chooseStorageLocation()} disabled={storageBusy || busy || capture.isRecording || renderInProgress}>
+                  {storageBusy ? "Checking folder…" : "Choose folder…"}
+                </button>
+                <small>Legacy projects in {storageLocation.legacyPath} are not moved. Screenstory keeps their original paths so you can continue opening them.</small>
+              </div>
+            </section>
+          )}
           {error && <div className="alert error" role="alert">{error}</div>}
           {notice && <div className="alert success" role="status">{notice}</div>}
           {installingDependency && <section className="dependency-install-progress" role="status">
