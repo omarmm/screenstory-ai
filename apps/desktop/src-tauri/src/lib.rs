@@ -1494,6 +1494,7 @@ fn stop_recording(state: State<'_, AppState>) -> Result<RecordingSummary, AppErr
 
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             get_app_info,
