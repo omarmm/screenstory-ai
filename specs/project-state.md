@@ -69,6 +69,9 @@ The existing Python/Tkinter recorder remains the only demonstrated capture proto
 
 ## Active tasks
 
+- FEAT-001 — Project Storage Location implementation plan: Proposed; implementation blocked on M1-T1 through M1-T3 and approval of SPEC-001/SPEC-003 contracts.
+- FEAT-001-T1 through FEAT-001-T6 are decomposed in `specs/tasks/FEAT-001-project-storage-location.md`; none is Ready until its Definition of Ready is met.
+
 - M1-T1 — CI/build baseline: Ready.
 - M1-T2 — Tauri application scaffold: Blocked on M1-T1 build baseline.
 - M1-T3 — Typed Rust bridge and least-privilege capabilities: Blocked on M1-T2.
@@ -109,4 +112,4 @@ ADR-013 and SPEC-004 establish a user-selected default parent directory for **co
 **New specification:** `specs/recording/SPEC-004-project-storage-location.md`  
 **New decision:** `specs/adr/ADR-013-project-storage-location.md`
 
-**Implementation status:** Specification approved; implementation tasks and verification are not yet started.
+**Implementation status:** Specification approved. Implementation task plan created at `specs/tasks/FEAT-001-project-storage-location.md`. No feature code has been implemented or verified. The feature is blocked on the production Tauri scaffold/native command boundary and approval of the SPEC-001 project-management and SPEC-003 recording-lifecycle contracts.
