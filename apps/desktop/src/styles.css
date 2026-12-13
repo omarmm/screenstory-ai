@@ -1000,3 +1000,4 @@ html[data-theme="dark"] option:hover {
 .project-nav-row.unavailable .project-dot { background: #6b7690; }
 .storage-settings .credential-form { flex-direction: column; align-items: flex-start; gap: 8px; }
 .storage-settings .storage-folder-list { width: 100%; }
+.version { cursor: help; }

@@ -4,7 +4,10 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDirectoryDialog } from "@tauri-apps/plugin-dialog";
 
-type AppInfo = { name: string; version: string; runtime: string };
+type AppInfo = {
+  name: string; version: string; runtime: string;
+  commit?: string; branch?: string; buildProfile?: "development" | "release"; executable?: string | null;
+};
 type Dependency = { id: string; feature: string; status: "available" | "missing" | "unsupported" | "error"; version: string | null; impact: string; packages?: string[]; canInstall: boolean; remediation: string | null };
 type DependencyInstallEvent = { dependencyId: string; stream: string; line: string };
 type DependencyReport = { dependencies: Dependency[] };
@@ -783,6 +786,15 @@ export default function App() {
     } finally { setBusy(false); }
   }
 
+  const buildLabel = appInfo
+    ? "v" + appInfo.version + (appInfo.commit ? " · " + appInfo.commit : "") + (appInfo.buildProfile === "development" ? " · development build" : "")
+    : "Starting…";
+  const buildTitle = appInfo
+    ? [appInfo.name + " " + appInfo.version, appInfo.commit && "Commit " + appInfo.commit, appInfo.branch && "Branch " + appInfo.branch,
+      appInfo.buildProfile && (appInfo.buildProfile === "development" ? "Development build (tauri dev)" : "Release build"),
+      appInfo.executable && "Running from " + appInfo.executable].filter(Boolean).join("\n")
+    : undefined;
+
   return (
     <main className="app-shell" data-theme={themeMode}>
       <header className="topbar">
@@ -796,7 +808,7 @@ export default function App() {
             onClick={() => setThemeMode((current) => current === "dark" ? "light" : "dark")}
           >{themeMode === "dark" ? "☀ Light mode" : "☾ Dark mode"}</button>
           <button className="theme-toggle" type="button" onClick={() => void openStorageSettings()} disabled={storageBusy}>Storage location</button>
-          <span className="version">{appInfo ? "v" + appInfo.version : "Starting…"}</span>
+          <span className="version" title={buildTitle} aria-label="Build">{buildLabel}</span>
         </div>
       </header>
       <div className="workspace">

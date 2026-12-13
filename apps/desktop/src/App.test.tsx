@@ -441,6 +441,16 @@ describe("Screenstory desktop application", () => {
     expect(screen.getByText(/tutorial\.mp4/)).toBeTruthy();
   });
 
+  it("shows which build is running", async () => {
+    invoke.mockImplementation((command: string) => command === "get_app_info"
+      ? Promise.resolve({ ...appInfo, commit: "9559a14-dirty", branch: "feat/x", buildProfile: "development", executable: "/repo/target/debug/screenstory" })
+      : standard(command));
+    render(<App />);
+    const build = await screen.findByLabelText("Build");
+    expect(build.textContent).toBe("v0.2.0 · 9559a14-dirty · development build");
+    expect(build.getAttribute("title")).toMatch(/Running from \/repo\/target\/debug\/screenstory/);
+  });
+
   it("surfaces a native startup/storage error without crashing", async () => {
     invoke.mockImplementation((command: string) => command === "get_app_info"
       ? Promise.resolve(appInfo)

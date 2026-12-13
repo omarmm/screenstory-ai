@@ -86,6 +86,12 @@ struct AppInfo {
     name: &'static str,
     version: &'static str,
     runtime: &'static str,
+    /// Git commit the binary was built from (with `-dirty` for uncommitted changes).
+    commit: &'static str,
+    branch: &'static str,
+    /// "development" for debug builds (`tauri dev`), "release" for packaged builds.
+    build_profile: &'static str,
+    executable: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -792,12 +798,16 @@ fn install_dependency_blocking(
     run_apt_operation(
         dependency_id,
         &app,
-        &install_args,
-        &format!("Installing packages: {}…", packages.join(", ")),
-    )?;
-
-    let updated = dependency_report();
-    if updated.dependencies.iter().find(|item| item.id == dependency_id)
+        name: "Screenstory",
+        version: env!("CARGO_PKG_VERSION"),
+        runtime: "Tauri",
+        commit: env!("SCREENSTORY_GIT_COMMIT"),
+        branch: env!("SCREENSTORY_GIT_BRANCH"),
+        build_profile: if cfg!(debug_assertions) { "development" } else { "release" },
+        executable: std::env::current_exe().ok().map(|path| path.to_string_lossy().into_owned()),
+    }
+}
+#[tauri::command]
         .is_some_and(|item| item.status == "available")
     {
         let _ = app.emit("dependency-install-output", DependencyInstallEvent {
