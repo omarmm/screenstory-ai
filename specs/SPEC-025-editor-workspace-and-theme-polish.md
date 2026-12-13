@@ -1,6 +1,6 @@
 # SPEC-025 — Editor Workspace and Theme Polish
 
-**Status:** In progress  
+**Status:** In progress — §2 superseded by [SPEC-026](timeline/SPEC-026-video-first-editor-workspace.md) (video-first editor)
 **Branch:** `feat/ui-polish-timeline-themes`  
 **Baseline:** `baseline/0.5.3-automatic-captions`
 
