@@ -943,9 +943,9 @@ export default function App() {
                     ))}
                   </div>
                   <div className="step-navigation">
-                    <button className="secondary-button" onClick={() => setActiveTimelineStepIndex((index) => Math.max(0, index - 1))} disabled={currentTimelineStepIndex === 0}>← Previous step</button>
+                    <button className="secondary-button" aria-label="Previous step" onClick={() => setActiveTimelineStepIndex((index) => Math.max(0, index - 1))} disabled={currentTimelineStepIndex === 0}>← Previous step</button>
                     <span>{currentTimelineStepIndex + 1} / {timeline.steps.length}</span>
-                    <button className="primary-button" onClick={() => setActiveTimelineStepIndex((index) => Math.min(timeline.steps.length - 1, index + 1))} disabled={currentTimelineStepIndex >= timeline.steps.length - 1}>Next step →</button>
+                    <button className="primary-button" aria-label="Next step" onClick={() => setActiveTimelineStepIndex((index) => Math.min(timeline.steps.length - 1, index + 1))} disabled={currentTimelineStepIndex >= timeline.steps.length - 1}>Next step →</button>
                   </div>
                   <div className="timeline-footer"><button className="secondary-button" onClick={addTimelineStep} disabled={timelineBusy || timeline.steps.length >= 60}>＋ Add manual step</button><span>Changes are local until you save a new revision.</span></div>
                   <section className="timeline-tools-section">
