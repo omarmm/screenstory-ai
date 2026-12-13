@@ -4,6 +4,7 @@ mod analysis;
 mod timeline;
 mod render;
 mod capture;
+mod storage;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -156,10 +157,40 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 fn projects_root() -> Result<PathBuf, AppError> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| AppError::new("HOME_UNAVAILABLE", "Could not locate your home folder."))?;
-    Ok(home.join("Videos").join("Screenstory").join("Projects"))
+    storage::load_catalog()
+        .map(|catalog| catalog.storage_root)
+        .map_err(|message| AppError::new("PROJECTS_FOLDER_ERROR", message))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageLocation {
+    path: String,
+    legacy_path: String,
+}
+
+#[tauri::command]
+fn get_storage_location() -> Result<StorageLocation, AppError> {
+    let catalog = storage::load_catalog()
+        .map_err(|message| AppError::new("STORAGE_SETTINGS_ERROR", message))?;
+    let legacy = storage::legacy_projects_root()
+        .map_err(|message| AppError::new("HOME_UNAVAILABLE", message))?;
+    Ok(StorageLocation {
+        path: catalog.storage_root.to_string_lossy().into_owned(),
+        legacy_path: legacy.to_string_lossy().into_owned(),
+    })
+}
+
+#[tauri::command]
+fn set_storage_location(path: String) -> Result<StorageLocation, AppError> {
+    let selected = storage::validate_storage_root(&path)
+        .map_err(|message| AppError::new("STORAGE_LOCATION_INVALID", message))?;
+    let mut catalog = storage::load_catalog()
+        .map_err(|message| AppError::new("STORAGE_SETTINGS_ERROR", message))?;
+    catalog.storage_root = selected;
+    storage::save_catalog(&catalog)
+        .map_err(|message| AppError::new("STORAGE_SETTINGS_SAVE_FAILED", message))?;
+    get_storage_location()
 }
 fn db_connection(project_dir: &Path) -> Result<Connection, AppError> {
     let connection = Connection::open(project_dir.join("project.sqlite")).map_err(|_| {
@@ -268,24 +299,13 @@ fn valid_project_id(id: &str) -> bool {
 }
 fn resolve_project_dir(id: &str) -> Result<PathBuf, AppError> {
     if !valid_project_id(id) {
-        return Err(AppError::new(
-            "INVALID_PROJECT_ID",
-            "That project identifier is not valid.",
-        ));
+        return Err(AppError::new("INVALID_PROJECT_ID", "That project identifier is not valid."));
     }
-    let directory = projects_root()?.join(id);
-    if !directory.join("project.sqlite").is_file() {
-        return Err(AppError::new(
-            "PROJECT_NOT_FOUND",
-            "This project could not be found.",
-        ));
-    }
+    let directory = storage::resolve_project(id)
+        .map_err(|message| AppError::new("PROJECT_NOT_FOUND", message))?;
     let connection = db_connection(&directory)?;
     if project_summary(&connection)?.id != id {
-        return Err(AppError::new(
-            "PROJECT_ID_MISMATCH",
-            "The project identifier does not match its metadata.",
-        ));
+        return Err(AppError::new("PROJECT_ID_MISMATCH", "The project identifier does not match its metadata."));
     }
     Ok(directory)
 }
@@ -788,30 +808,28 @@ fn check_dependencies() -> DependencyReport {
 
 #[tauri::command]
 fn list_projects() -> Result<Vec<ProjectSummary>, AppError> {
-    let root = projects_root()?;
-    fs::create_dir_all(&root).map_err(|_| {
-        AppError::new(
-            "PROJECTS_FOLDER_ERROR",
-            "Could not create the Screenstory projects folder.",
-        )
-    })?;
-    let entries = fs::read_dir(root).map_err(|_| {
-        AppError::new(
-            "PROJECTS_FOLDER_ERROR",
-            "Could not read the Screenstory projects folder.",
-        )
-    })?;
-    let mut projects = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.path().join("project.sqlite").is_file() {
-            continue;
-        }
-        if let Ok(connection) = db_connection(&entry.path()) {
-            if let Ok(summary) = project_summary(&connection) {
-                projects.push(summary);
+    let roots = storage::project_roots()
+        .map_err(|message| AppError::new("PROJECTS_FOLDER_ERROR", message))?;
+    let mut projects_by_id = HashMap::new();
+    for root in roots {
+        fs::create_dir_all(&root).map_err(|_| AppError::new(
+            "PROJECTS_FOLDER_ERROR", "Could not access a Screenstory projects folder."
+        ))?;
+        let entries = fs::read_dir(&root).map_err(|_| AppError::new(
+            "PROJECTS_FOLDER_ERROR", "Could not read a Screenstory projects folder."
+        ))?;
+        for entry in entries.flatten() {
+            let directory = entry.path();
+            if !directory.join("project.sqlite").is_file() { continue; }
+            if let Ok(connection) = db_connection(&directory) {
+                if let Ok(summary) = project_summary(&connection) {
+                    let _ = storage::register_project(&summary.id, &directory);
+                    projects_by_id.insert(summary.id.clone(), summary);
+                }
             }
         }
     }
+    let mut projects: Vec<_> = projects_by_id.into_values().collect();
     projects.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     Ok(projects)
 }
@@ -903,6 +921,8 @@ fn create_project(name: String, state: State<'_, AppState>) -> Result<ProjectSum
     })();
     match result {
         Ok(summary) => {
+            storage::register_project(&summary.id, &directory)
+                .map_err(|message| AppError::new("STORAGE_CATALOG_FAILED", message))?;
             *state.active_project.lock().map_err(|_| {
                 AppError::new(
                     "STATE_LOCK_ERROR",
@@ -1276,17 +1296,17 @@ fn delete_project(project_id: String, state: State<'_, AppState>) -> Result<(), 
         return Err(AppError::new("ANALYSIS_IN_PROGRESS", "Cancel or finish AI analysis before deleting this project."));
     }
 
-    let root = projects_root()?.canonicalize()
-        .map_err(|_| AppError::new("PROJECTS_FOLDER_ERROR", "The local projects folder is unavailable."))?;
     let target = project_dir.canonicalize()
         .map_err(|_| AppError::new("PROJECT_NOT_FOUND", "This project folder could not be found."))?;
-    if !target.starts_with(&root) || target == root {
-        return Err(AppError::new("PROJECT_PATH_INVALID", "The project folder resolved outside the managed projects directory."));
+    if target != project_dir.canonicalize().unwrap_or_default() || !target.join("project.sqlite").is_file() {
+        return Err(AppError::new("PROJECT_PATH_INVALID", "The selected project folder is not valid."));
     }
     fs::remove_dir_all(&target).map_err(|_| AppError::new(
         "PROJECT_DELETE_FAILED",
         "The project could not be deleted. Check folder permissions and retry.",
     ))?;
+    storage::unregister_project(&project_id)
+        .map_err(|message| AppError::new("STORAGE_CATALOG_FAILED", message))?;
 
     let mut active = state.active_project.lock()
         .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?;
@@ -1479,6 +1499,8 @@ pub fn run() {
             get_app_info,
             check_dependencies,
             install_dependency,
+            get_storage_location,
+            set_storage_location,
             list_projects,
             get_active_project,
             create_project,
