@@ -991,13 +991,19 @@ html[data-theme="dark"] option:hover {
 .app-shell[data-theme="dark"] .capture-window { background:#1b1d24; border-color:#343641; }
 .app-shell[data-theme="dark"] .capture-window-top { border-bottom-color:#30323d; }
 
-/* Storage settings and unavailable projects (ADR-013). */
+/* Storage settings, unavailable projects and collapsible AI settings (ADR-013, SPEC-026). */
 .storage-settings .credential-form + .credential-form { margin-top: 12px; }
 .storage-folder-list { list-style: none; margin: 4px 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .storage-folder-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 11px; color: #8997b1; }
 .storage-folder-list code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-nav-row.unavailable .project-nav { opacity: .55; cursor: default; }
 .project-nav-row.unavailable .project-dot { background: #6b7690; }
+.ai-settings > summary { list-style: none; cursor: pointer; }
+.ai-settings > summary::-webkit-details-marker { display: none; }
+.ai-settings:not([open]) > summary { margin-bottom: 0; }
+.ai-settings > summary h2::after { content: " ▾"; font-size: .7em; color: #7785a0; }
+.ai-settings:not([open]) > summary h2::after { content: " ▸"; }
+.primary-button.compact { font-size: 10px; padding: 7px 11px; }
+.version { cursor: help; }
 .storage-settings .credential-form { flex-direction: column; align-items: flex-start; gap: 8px; }
 .storage-settings .storage-folder-list { width: 100%; }
-.version { cursor: help; }

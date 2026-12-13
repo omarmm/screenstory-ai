@@ -1,43 +1,21 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDirectoryDialog } from "@tauri-apps/plugin-dialog";
+import EditorWorkspace from "./editor/EditorWorkspace";
+import { TERMINAL_RENDER_STATES, friendlyError } from "./types";
+import type { AppInfo, Project, Recording, RenderStatus, StorageLocation, TimelineDocument } from "./types";
 
-type AppInfo = {
-  name: string; version: string; runtime: string;
-  commit?: string; branch?: string; buildProfile?: "development" | "release"; executable?: string | null;
-};
 type Dependency = { id: string; feature: string; status: "available" | "missing" | "unsupported" | "error"; version: string | null; impact: string; packages?: string[]; canInstall: boolean; remediation: string | null };
 type DependencyInstallEvent = { dependencyId: string; stream: string; line: string };
 type DependencyReport = { dependencies: Dependency[] };
-type Project = {
-  id: string; name: string; createdAt: string; updatedAt: string; recordingsCount: number;
-  /** The project's folder on disk. */
-  location?: string;
-  /** False when the folder is missing, e.g. on a disconnected drive. */
-  available?: boolean;
-};
-type ProjectFolderUsage = { path: string; projectCount: number; available: boolean };
-type StorageLocation = {
-  path: string; pathAvailable: boolean; defaultPath: string; projectFolders: ProjectFolderUsage[];
-};
-type Recording = {
-  id: string; fileName: string; createdAt: string; durationSeconds: number;
-  captureBackend?: string; captureSourceType?: string; captureSourceName?: string; hasTimeline: boolean;
-};
 type CaptureSource = {
   id: string; name: string; sourceType: "display" | "window"; backend: string;
   width: number; height: number; isAvailable: boolean; isMinimized: boolean; appHint: string | null;
 };
 type CaptureStatus = { isRecording: boolean; fileName: string | null; startedAtMs: number | null; warning?: string | null };
 type RenderStarted = { runId: string; timelineId: string; timelineRevision: number; outputFileName: string };
-type RenderStatus = {
-  runId: string; recordingId: string; timelineId: string; timelineRevision: number; status: string;
-  progress: number; outputFileName: string; outputPath: string | null; outputSizeBytes: number;
-  durationSeconds: number; errorCode: string | null; rendererVersion: string;
-  hasAudio: boolean; annotationCount: number; activeZoomCount: number;
-};
 type GeminiModelSettings = { primaryModel: string; fallbackModel: string | null; automaticFallback: boolean };
 type AnalysisStarted = {
   runId: string; recordingId: string; fileName: string; model: string;
@@ -55,43 +33,7 @@ type AnalysisDraft = {
   steps: { id: string; title: string; description: string; startMs: number; endMs: number; confidence: number; evidenceKind: string; evidenceFrameIds: string[] }[];
   zoomSuggestions: { id: string; startMs: number; endMs: number; x: number; y: number; width: number; height: number; targetScale: number; rationale: string; evidenceFrameIds: string[] }[];
 };
-type TimelineStep = {
-  id: string; title: string; description: string; startMs: number; endMs: number;
-  origin: "ai" | "manual"; evidenceFrameIds: string[]; confidence: number | null; evidenceKind: string | null;
-};
-type TimelineZoom = {
-  id: string; startMs: number; endMs: number; x: number; y: number; width: number; height: number;
-  targetScale: number; rationale: string; evidenceFrameIds: string[]; origin: string;
-  approvalStatus: "pending" | "accepted" | "rejected"; transitionDurationMs: number;
-};
-type TimelineAnnotation = {
-  id: string; text: string; language: "ar" | "en" | "mixed"; startMs: number; endMs: number;
-  x: number; y: number; maxWidth: number; fontSize: number; foreground: string; background: string;
-  alignment: "left" | "center" | "right"; direction: "rtl" | "ltr" | "auto"; origin: "ai" | "manual";
-};
-type TimelineDocument = {
-  schemaVersion: number; timelineId: string; recordingId: string; sourceFileName: string;
-  sourceDurationMs: number; sourceAnalysisRunId: string; revision: number;
-  createdAtMs: number; updatedAtMs: number; status: string; language: string;
-  steps: TimelineStep[];
-  zoomSegments: TimelineZoom[];
-  annotations: TimelineAnnotation[];
-  captionGenerationVersion?: number;
-};
-
 type ThemeMode = "dark" | "light";
-
-function colorWithOpacity(hex: string, opacityPercent: number): string {
-  const normalized = /^#[0-9a-f]{6}$/i.test(hex) ? hex : "#000000";
-  const alpha = Math.round(Math.min(100, Math.max(0, opacityPercent)) * 255 / 100)
-    .toString(16).padStart(2, "0").toUpperCase();
-  return normalized + alpha;
-}
-
-function colorOpacityPercent(value: string): number {
-  if (!/^#[0-9a-f]{8}$/i.test(value)) return 100;
-  return Math.round(parseInt(value.slice(7, 9), 16) / 255 * 100);
-}
 
 function formatDuration(totalSeconds: number): string {
   const seconds = Math.max(0, Math.floor(totalSeconds));
@@ -105,12 +47,6 @@ function formatDate(value: string): string {
   if (!Number.isFinite(numeric)) return "Recently";
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(numeric));
 }
-function friendlyError(error: unknown): string {
-  if (typeof error === "string") return error;
-  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message;
-  return "Something went wrong. Please try again.";
-}
-
 export default function App() {
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -155,10 +91,6 @@ export default function App() {
     const saved = window.localStorage.getItem("screenstory-theme");
     return saved === "light" ? "light" : "dark";
   });
-  const [bulkCaptionFontSize, setBulkCaptionFontSize] = useState(44);
-  const [bulkCaptionTextColor, setBulkCaptionTextColor] = useState("#FFFFFF");
-  const [bulkCaptionBackgroundColor, setBulkCaptionBackgroundColor] = useState("#000000");
-  const [bulkCaptionBackgroundOpacity, setBulkCaptionBackgroundOpacity] = useState(70);
 
   const ffmpeg = dependencies?.dependencies.find((item) => item.id === "ffmpeg");
 
@@ -166,7 +98,7 @@ export default function App() {
   const availableCaptureSources = captureSources.filter((source) => source.isAvailable);
   const elapsedSeconds = useMemo(() => capture.startedAtMs === null ? 0 : Math.floor((clock - capture.startedAtMs) / 1000), [capture.startedAtMs, clock]);
   const timelineDirty = !!timeline && savedTimelineSignature !== JSON.stringify(timeline);
-  const renderInProgress = !!renderStatus && !["completed", "failed", "cancelled", "interrupted"].includes(renderStatus.status);
+  const renderInProgress = !!renderStatus && !TERMINAL_RENDER_STATES.includes(renderStatus.status);
 
   async function installDependency(dependency: Dependency): Promise<boolean> {
     if (!dependency.canInstall || installingDependency) return false;
@@ -407,6 +339,12 @@ export default function App() {
     } catch (reason) { setError(friendlyError(reason)); }
     finally { setBusy(false); }
   }
+  function closeEditor() {
+    setTimeline(null);
+    setSavedTimelineSignature(null);
+    setNotice(null);
+    void refreshProjects().catch((reason) => setError(friendlyError(reason)));
+  }
   async function deleteProject(project: Project) {
     const approved = window.confirm(
       "Permanently delete project “" + project.name + "”? This removes its recordings, sampled frames, analyses, timelines, and exported videos. This cannot be undone."
@@ -548,13 +486,22 @@ export default function App() {
       setSavedTimelineSignature(JSON.stringify(created));
       setRecordings((current) => current.map((recording) => recording.id === created.recordingId ? { ...recording, hasTimeline: true } : recording));
       setRenderStatus(null);
-      setNotice("Editable timeline created at revision " + created.revision + ". The AI draft and original recording remain unchanged.");
-    } catch (reason) { setError(friendlyError(reason)); }
+      setNotice(null);
+    } catch (reason) {
+      const existing = recordings.find((recording) => recording.id === activeAnalysis.recordingId);
+      if (reason && typeof reason === "object" && "code" in reason && reason.code === "TIMELINE_ALREADY_EXISTS" && existing) {
+        setTimelineBusy(false);
+        await openTimeline({ ...existing, hasTimeline: true });
+        setNotice("This recording was already being edited, so your existing edits were kept. The new AI results were not applied.");
+        return;
+      }
+      setError(friendlyError(reason));
+    }
     finally { setTimelineBusy(false); }
   }
   async function openTimeline(recording: Recording) {
     if (!recording.hasTimeline) {
-      setNotice("This recording has no editable timeline yet. Run Gemini analysis successfully, then choose “Create editable timeline” from the completed draft.");
+      setNotice("Analyze this recording with AI first. Screenstory then opens it in the editor.");
       return;
     }
     setTimelineBusy(true); setError(null); setNotice(null);
@@ -571,123 +518,10 @@ export default function App() {
         setSavedTimelineSignature(JSON.stringify(opened));
         const history = await invoke<RenderStatus[]>("list_render_history", { recordingId: opened.recordingId }).catch(() => []);
         setRenderStatus(history[0] ?? null);
-        setNotice("Opened timeline · revision " + opened.revision + ".");
+        setNotice(null);
       }
     } catch (reason) { setError(friendlyError(reason)); }
     finally { setTimelineBusy(false); }
-  }
-  function updateTimelineStep(index: number, patch: Partial<TimelineStep>) {
-    setTimeline((current) => current ? {
-      ...current,
-      steps: current.steps.map((step, stepIndex) => stepIndex === index ? { ...step, ...patch } : step),
-    } : current);
-  }
-  function addTimelineStep() {
-    setTimeline((current) => {
-      if (!current) return current;
-      const lastEnd = current.steps.reduce((latest, step) => Math.max(latest, step.endMs), 0);
-      if (lastEnd >= current.sourceDurationMs) {
-        setError("There is no remaining time after the last step. Shorten a step before adding another.");
-        return current;
-      }
-      const end = Math.min(current.sourceDurationMs, lastEnd + 3000);
-      const id = "manual-" + Date.now();
-      return {
-        ...current,
-        steps: [...current.steps, {
-          id, title: "New tutorial step", description: "Describe what the viewer should do.",
-          startMs: lastEnd, endMs: end, origin: "manual", evidenceFrameIds: [],
-          confidence: null, evidenceKind: null,
-        }],
-      };
-    });
-  }
-  function removeTimelineStep(index: number) {
-    setTimeline((current) => {
-      if (!current || current.steps.length <= 1) {
-        setError("A timeline must contain at least one step.");
-        return current;
-      }
-      return { ...current, steps: current.steps.filter((_, stepIndex) => stepIndex !== index) };
-    });
-  }
-  function sortTimelineSteps() {
-    setTimeline((current) => current ? { ...current, steps: [...current.steps].sort((a, b) => a.startMs - b.startMs) } : current);
-  }
-  function updateTimelineZoom(index: number, patch: Partial<TimelineZoom>) {
-    setTimeline((current) => current ? {
-      ...current,
-      zoomSegments: current.zoomSegments.map((zoom, zoomIndex) => zoomIndex === index ? { ...zoom, ...patch } : zoom),
-    } : current);
-  }
-  function addManualZoom() {
-    setTimeline((current) => {
-      if (!current) return current;
-      const occupied = current.zoomSegments
-        .filter((zoom) => zoom.origin === "manual" || zoom.approvalStatus === "accepted")
-        .sort((a, b) => a.startMs - b.startMs);
-      let start = 0;
-      for (const zoom of occupied) {
-        if (zoom.startMs - start >= 2000) break;
-        start = Math.max(start, zoom.endMs);
-      }
-      if (current.sourceDurationMs - start < 500) {
-        setError("There is no free time range for another active zoom. Move or reject an existing zoom first.");
-        return current;
-      }
-      return {
-        ...current,
-        zoomSegments: [...current.zoomSegments, {
-          id: "manual-zoom-" + Date.now(), startMs: start, endMs: Math.min(current.sourceDurationMs, start + 2000),
-          x: 0.25, y: 0.25, width: 0.5, height: 0.5, targetScale: 1.5,
-          rationale: "Manual focus region", evidenceFrameIds: [], origin: "manual",
-          approvalStatus: "accepted", transitionDurationMs: 250,
-        }],
-      };
-    });
-  }
-  function removeTimelineZoom(index: number) {
-    setTimeline((current) => current ? {
-      ...current, zoomSegments: current.zoomSegments.filter((_, zoomIndex) => zoomIndex !== index),
-    } : current);
-  }
-  function addTimelineAnnotation() {
-    setTimeline((current) => current ? {
-      ...current,
-      annotations: [...current.annotations, {
-        id: "annotation-" + Date.now(), text: "Add your caption", language: "mixed",
-        startMs: 0, endMs: Math.min(current.sourceDurationMs, 3000),
-        x: 0.5, y: 0.92, maxWidth: 0.84, fontSize: 44,
-        foreground: "#FFFFFF", background: "#000000B3", alignment: "center",
-        direction: "auto", origin: "manual",
-      }],
-    } : current);
-  }
-  function updateTimelineAnnotation(index: number, patch: Partial<TimelineAnnotation>) {
-    setTimeline((current) => current ? {
-      ...current,
-      annotations: current.annotations.map((annotation, annotationIndex) => annotationIndex === index ? { ...annotation, ...patch } : annotation),
-    } : current);
-  }
-  function removeTimelineAnnotation(index: number) {
-    setTimeline((current) => current ? {
-      ...current, annotations: current.annotations.filter((_, annotationIndex) => annotationIndex !== index),
-    } : current);
-  }
-  function applyStyleToAllCaptions() {
-    if (!timeline || timeline.annotations.length === 0) return;
-    const requestedFontSize = Number.isFinite(bulkCaptionFontSize) ? Math.round(bulkCaptionFontSize) : 44;
-    const fontSize = Math.min(72, Math.max(12, requestedFontSize));
-    const background = colorWithOpacity(bulkCaptionBackgroundColor, bulkCaptionBackgroundOpacity);
-    setTimeline((current) => current ? {
-      ...current,
-      annotations: current.annotations.map((annotation) => ({
-        ...annotation,
-        fontSize,
-        foreground: bulkCaptionTextColor,
-        background,
-      })),
-    } : current);
   }
   async function saveTimeline() {
     if (!timeline) return;
@@ -696,7 +530,7 @@ export default function App() {
       const saved = await invoke<TimelineDocument>("save_timeline", { timeline, expectedRevision: timeline.revision });
       setTimeline(saved);
       setSavedTimelineSignature(JSON.stringify(saved));
-      setNotice("Timeline saved · revision " + saved.revision + ". Previous revisions remain available.");
+      setNotice("Saved. Earlier versions are kept in the project folder.");
     } catch (reason) { setError(friendlyError(reason)); }
     finally { setTimelineBusy(false); }
   }
@@ -705,7 +539,7 @@ export default function App() {
     setTimelineBusy(true); setError(null);
     try {
       const latest = await invoke<TimelineDocument | null>("get_timeline_for_recording", { recordingId: timeline.recordingId });
-      if (latest) { setTimeline(latest); setSavedTimelineSignature(JSON.stringify(latest)); setRenderStatus(null); setNotice("Loaded the latest saved timeline revision."); }
+      if (latest) { setTimeline(latest); setSavedTimelineSignature(JSON.stringify(latest)); setNotice("Unsaved changes were discarded."); }
     } catch (reason) { setError(friendlyError(reason)); }
     finally { setTimelineBusy(false); }
   }
@@ -713,7 +547,7 @@ export default function App() {
   async function startExport() {
     if (!timeline) return;
     if (timelineDirty) {
-      setError("Save your timeline revision before exporting. Screenstory never exports unsaved edits.");
+      setError("Save your changes before exporting.");
       return;
     }
     setRenderBusy(true); setError(null); setNotice(null);
@@ -728,7 +562,7 @@ export default function App() {
         if (!await ensureRuntimeDependency("caption-rendering")) return;
         if (!await ensureRuntimeDependency("caption-fonts")) return;
         const includesArabic = timeline.annotations.some((annotation) =>
-          annotation.language !== "en" || /[\\u0600-\\u06FF\\u0750-\\u077F\\u08A0-\\u08FF\\uFB50-\\uFDFF\\uFE70-\\uFEFF]/.test(annotation.text)
+          annotation.language !== "en" || /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(annotation.text)
         );
         if (includesArabic && !await ensureRuntimeDependency("arabic-shaping")) return;
       }
@@ -738,7 +572,7 @@ export default function App() {
       });
       const initial = await invoke<RenderStatus>("get_render_status", { runId: started.runId });
       setRenderStatus(initial);
-      setNotice("MP4 export started · timeline revision " + started.timelineRevision + ".");
+      setNotice(null);
     } catch (reason) { setError(friendlyError(reason)); }
     finally { setRenderBusy(false); }
   }
@@ -794,13 +628,15 @@ export default function App() {
       appInfo.buildProfile && (appInfo.buildProfile === "development" ? "Development build (tauri dev)" : "Release build"),
       appInfo.executable && "Running from " + appInfo.executable].filter(Boolean).join("\n")
     : undefined;
+  const editing = !!timeline && !!activeProject;
+  const exportBlockedReason = capture.isRecording ? "Stop the recording before exporting." : null;
+  const analysisRunning = activeAnalysis !== null && !["completed", "failed", "cancelled", "interrupted", "missing"].includes(activeAnalysis.status);
 
   return (
     <main className="app-shell" data-theme={themeMode}>
       <header className="topbar">
         <a className="brand" href="#" aria-label="Screenstory home"><span className="brand-mark">S</span><span>screenstory</span></a>
         <div className="topbar-right">
-          <span className="topbar-label">LOCAL WORKSPACE</span>
           <button
             className="theme-toggle"
             type="button"
@@ -813,8 +649,8 @@ export default function App() {
       </header>
       <div className="workspace">
         <aside className="sidebar">
-          <div className="sidebar-heading"><span className="eyebrow">YOUR WORKSPACE</span><button className="icon-button" onClick={() => setShowCreate((value) => !value)} aria-label="Add project" disabled={busy || capture.isRecording || renderInProgress}>＋</button></div>
-          <button className={"nav-item " + (!activeProject ? "selected" : "")} onClick={() => { if (!capture.isRecording) { setActiveProject(null); setRecordings([]); } }}>
+          <div className="sidebar-heading"><span className="eyebrow">YOUR WORKSPACE</span><button className="icon-button" onClick={() => { if (!editing) setShowCreate((value) => !value); }} aria-label="Add project" disabled={busy || capture.isRecording || renderInProgress || editing}>＋</button></div>
+          <button className={"nav-item " + (!activeProject ? "selected" : "")} disabled={editing} onClick={() => { if (!capture.isRecording) { setActiveProject(null); setRecordings([]); } }}>
             <span className="nav-icon">⌂</span> Overview
           </button>
           <div className="project-list-heading">PROJECTS <span>{projects.length}</span></div>
@@ -824,27 +660,48 @@ export default function App() {
               <span className="project-nav" title={"Folder not available: " + (project.location ?? "")}>
                 <span className="project-dot" /><span className="project-nav-name">{project.name}</span><span className="project-count">offline</span>
               </span>
-              <button className="icon-button" onClick={() => void forgetProject(project)} disabled={busy}
+              <button className="icon-button" onClick={() => void forgetProject(project)} disabled={busy || editing}
                 aria-label={"Remove " + project.name + " from the list"} title="Remove from the list (deletes no files)">−</button>
             </div>
           ) : (
             <div className="project-nav-row" key={project.id}>
               <button className={"project-nav " + (activeProject?.id === project.id ? "selected" : "")}
-                onClick={() => void openProject(project)} disabled={busy || capture.isRecording || renderInProgress} title={project.name + (project.location ? "\n" + project.location : "")}>
+                onClick={() => void openProject(project)} disabled={busy || capture.isRecording || renderInProgress || editing} title={project.name + (project.location ? "\n" + project.location : "")}>
                 <span className="project-dot" /><span className="project-nav-name">{project.name}</span><span className="project-count">{project.recordingsCount}</span>
               </button>
               <button className="icon-button danger-icon-button" onClick={() => void deleteProject(project)}
-                disabled={busy || capture.isRecording || renderInProgress} aria-label={"Delete project " + project.name}
+                disabled={busy || capture.isRecording || renderInProgress || editing} aria-label={"Delete project " + project.name}
                 title={"Delete project " + project.name}>×</button>
             </div>
           ))}
           <div className="sidebar-bottom"><span className="local-indicator" />Stored on this device</div>
         </aside>
 
-        <section className="main-content">
+        <section className={"main-content" + (editing ? " editing" : "")}>
+          {editing && timeline ? (
+            <>
+              {error && <div className="alert error" role="alert">{error}</div>}
+              {notice && <div className="alert success" role="status">{notice}</div>}
+              <EditorWorkspace
+                timeline={timeline}
+                onTimelineChange={(update) => setTimeline((current) => current ? update(current) : current)}
+                dirty={timelineDirty}
+                saving={timelineBusy}
+                renderStatus={renderStatus}
+                exportBusy={renderBusy}
+                exportBlockedReason={exportBlockedReason}
+                onSave={() => void saveTimeline()}
+                onRevert={() => void reloadTimeline()}
+                onExport={() => void startExport()}
+                onCancelExport={() => void cancelExport()}
+                onClose={closeEditor}
+                onError={(message) => { setNotice(null); setError(message); }}
+              />
+            </>
+          ) : (<>
           <div className="page-heading">
             <div><div className="eyebrow">SCREENSTORY STUDIO</div><h1>{activeProject ? activeProject.name : "Create a clear story."}</h1>
-              <p>{activeProject ? "Record your workflow. Your original video stays safely in this project." : "Capture your workflow locally, then turn it into a tutorial."}</p></div>
+              <p>{activeProject ? "Record a workflow, let AI find the key moments, then polish the video in the editor." : "Capture your workflow locally, then turn it into a tutorial."}</p></div>
             {!activeProject && <button className="primary-button" onClick={() => setShowCreate(true)}>＋ New project</button>}
           </div>
           {showStorageSettings && storageLocation && (
@@ -908,15 +765,103 @@ export default function App() {
                 <div className="hero-art" aria-hidden="true"><div className="screen-frame"><div className="screen-top"><i /><i /><i /></div>
                   <div className="screen-body"><div className="screen-side" /><div className="screen-lines"><i /><i /><i /><b /></div></div><div className="play-mark">▶</div></div></div>
               </div>
-              <div className="feature-card"><div className="feature-icon">◉</div><h3>Capture locally</h3><p>Your original recording stays on your machine. No upload is required to record.</p></div>
-              <div className="feature-card"><div className="feature-icon">▤</div><h3>Keep work organized</h3><p>Each project keeps its recordings and assets together in a dedicated folder.</p></div>
-              <div className="feature-card"><div className="feature-icon">✦</div><h3>AI tutorial draft</h3><p>Review evidence-linked steps and convert them into a separate editable timeline after explicit cloud consent.</p></div>
+              <div className="feature-card"><div className="feature-icon">◉</div><h3>Record</h3><p>Capture your screen locally. Your original recording never leaves this computer unless you choose AI analysis.</p></div>
+              <div className="feature-card"><div className="feature-icon">✦</div><h3>Analyze</h3><p>AI finds the key moments, suggests zooms and writes step-by-step instructions you can review.</p></div>
+              <div className="feature-card"><div className="feature-icon">▤</div><h3>Edit & export</h3><p>Polish zooms and captions on a timeline with a live preview, then export an MP4.</p></div>
             </div>
           ) : (
             <div className="project-view">
-              <section className="analysis-settings">
-                <div className="section-heading"><div><span className="eyebrow">AI PROVIDER</span><h2>Gemini analysis</h2></div>
-                  <span className={geminiKeyConfigured ? "credential-pill ready" : "credential-pill"}>{geminiKeyConfigured ? "API KEY SAVED" : "SETUP REQUIRED"}</span></div>
+              <section className="record-card">
+                <div className="record-card-heading"><div><span className="eyebrow">RECORD</span><h2>Capture your workflow</h2><p>Full desktop or a single window · 30 FPS · MP4</p></div>
+                  <span className={"recording-state " + (capture.isRecording ? "live" : "")}><i />{capture.isRecording ? "RECORDING" : "READY"}</span></div>
+                <div className="capture-source-picker">
+                  <div className="capture-source-heading">
+                    <label htmlFor="capture-source">Capture source</label>
+                    <button type="button" className="text-button" onClick={() => void refreshCaptureSources().catch((reason) => setError(friendlyError(reason)))} disabled={capture.isRecording || busy}>
+                      Refresh sources
+                    </button>
+                  </div>
+                  <select id="capture-source" value={selectedCaptureSourceId}
+                    onChange={(event) => setSelectedCaptureSourceId(event.target.value)}
+                    disabled={capture.isRecording || busy || loading || availableCaptureSources.length === 0}>
+                    {captureSources.length === 0 && <option value="">No capture sources detected</option>}
+                    {captureSources.map((source) => (
+                      <option key={source.id} value={source.id} disabled={!source.isAvailable}>
+                        {source.name}{source.appHint ? " · " + source.appHint : ""}{source.isMinimized ? " · minimized" : ""}
+                      </option>
+                    ))}
+                  </select>
+                  {captureSources.some((source) => source.backend === "portal-pipewire") && <p className="capture-source-note">This desktop is using Wayland. Portal/PipeWire recording is not enabled in this build yet.</p>}
+                  {captureSources.length > 0 && availableCaptureSources.length === 0 && <p className="capture-source-note">No supported X11 capture source is currently available.</p>}
+                  <p className="capture-source-note">Window geometry is fixed when recording starts. If the selected window closes, minimizes, or resizes, Screenstory finalizes the captured portion.</p>
+                </div>
+                <div className="capture-preview"><div className="capture-window"><div className="capture-window-top"><span /><span /><span /></div>
+                  <div className="capture-center"><span className={"capture-pulse " + (capture.isRecording ? "active" : "")} />
+                    <strong>{capture.isRecording ? formatDuration(elapsedSeconds) : "Ready when you are"}</strong>
+                    <small>{capture.isRecording ? capture.fileName : (selectedCaptureSource?.name ?? "Choose a capture source above.")}</small></div></div></div>
+                <div className="record-controls">
+                  {capture.isRecording ? <button className="stop-button" onClick={() => void stopRecording()} disabled={busy}><span className="stop-square" />{busy ? "Finalizing MP4…" : "Stop & save"}</button>
+                    : <button className="record-button" onClick={() => void startRecording()} disabled={busy || loading || !selectedCaptureSource?.isAvailable}><span className="record-circle" />{busy ? "Starting…" : ffmpeg?.status === "missing" ? "Set up & start recording" : "Start recording"}</button>}
+                  <span className="record-hint">{capture.isRecording ? "Keep Screenstory open until the MP4 is finalized." : "Recording begins after you press Start. Nothing is captured before then."}</span>
+                </div>
+              </section>
+
+              <section className="recordings-card"><div className="section-heading"><div><span className="eyebrow">RECORDINGS</span><h2>Your videos</h2></div><span className="count-pill">{recordings.length}</span></div>
+                {recordings.length === 0 ? <div className="recordings-empty"><span className="empty-video-icon">▹</span><strong>No recordings yet</strong><p>Your saved desktop recordings will appear here.</p></div>
+                  : <div className="recording-list">{recordings.map((recording) => <div className="recording-row" key={recording.id}>
+                    <div className="recording-file-icon">MP4</div>
+                    <div className="recording-details"><strong>{recording.fileName}</strong><span>{formatDate(recording.createdAt)} · {formatDuration(recording.durationSeconds)}{recording.captureSourceName ? " · " + recording.captureSourceName : ""}</span></div>
+                    {recording.hasTimeline
+                      ? <button className="primary-button compact" onClick={() => void openTimeline(recording)} disabled={timelineBusy || busy}>Open editor</button>
+                      : <span className="timeline-missing" title="Analyze the recording with AI to create an editable timeline.">Not analyzed yet</span>}
+                    <button className="analysis-button" onClick={() => void startAnalysis(recording)} disabled={analysisBusy || busy || capture.isRecording || analysisRunning}>{recording.hasTimeline ? "Analyze again" : "Analyze with AI"}</button>
+                    <button className="delete-recording-button" onClick={() => void deleteRecording(recording)} disabled={busy || capture.isRecording || renderInProgress} aria-label={"Delete recording " + recording.fileName} title="Delete recording and its related data">Delete</button>
+                  </div>)}</div>}
+              </section>
+
+              {activeAnalysis && (
+                <section className="analysis-progress-card">
+                  <div className="section-heading"><div><span className="eyebrow">AI ANALYSIS</span><h2>{activeAnalysis.sourceFileName}</h2></div><span className={"analysis-status-pill " + activeAnalysis.status}>{ANALYSIS_STATUS_LABELS[activeAnalysis.status] ?? activeAnalysis.status.replaceAll("_", " ")}</span></div>
+                  {activeAnalysis.status === "extracting_frames" && <>
+                    <p>Preparing up to 30 representative frames locally (roughly one per second). The original MP4 stays on this device.</p>
+                    <div className="progress-track"><span style={{ width: activeAnalysis.totalFrames ? (activeAnalysis.completedFrames / activeAnalysis.totalFrames * 100) + "%" : "4%" }} /></div>
+                    <small>{activeAnalysis.completedFrames} / {activeAnalysis.totalFrames || "…"} frames extracted</small>
+                  </>}
+                  {activeAnalysis.status === "awaiting_cloud_consent" && <>
+                    <p>Local frame preparation is complete. No data has been sent yet.</p>
+                    <div className="consent-details"><strong>Transfer review</strong><span>Provider: Google Gemini</span><span>Primary model: {activeAnalysis.primaryModel}</span>{activeAnalysis.primaryModel === "gemini-3.1-pro-preview" && <span>Billing: paid Gemini API tier required; not included in the Free tier.</span>}<span>Fallback model: {activeAnalysis.automaticFallback ? activeAnalysis.fallbackModel : "Disabled"}</span><span>Recording: {activeAnalysis.sourceFileName} · {formatDuration(activeAnalysis.durationSeconds ?? 0)}</span><span>Sampled frames: {activeAnalysis.completedFrames} · {(activeAnalysis.totalBytes / (1024 * 1024)).toFixed(2)} MiB</span><span>Workflow text: {activeAnalysis.workflowDescription.trim() ? "Included" : "None"}</span><b>Only sampled frames and the optional text are sent. The original MP4 is not uploaded.</b><small>Frames can still contain private information. Automatic redaction is not guaranteed.</small></div>
+                    <div className="analysis-actions"><button className="primary-button" onClick={() => void sendAnalysisToGemini()} disabled={!geminiKeyConfigured || analysisBusy}>Approve & send frames to Gemini</button><button className="secondary-button" onClick={() => void cancelAnalysis()}>Cancel run</button></div>
+                    {!geminiKeyConfigured && <small>Save a Gemini API key in AI settings below before approving the transfer.</small>}
+                  </>}
+                  {activeAnalysis.status === "sending_to_provider" && <>
+                    <p>
+                      {activeAnalysis.model !== activeAnalysis.primaryModel
+                        ? "The primary model was unavailable. Screenstory is trying the fallback model " + activeAnalysis.model + "."
+                        : "Gemini is reviewing the approved sample frames and preparing evidence-linked tutorial steps."}
+                    </p>
+                    <div className="progress-track"><span className="indeterminate" /></div>
+                    <button className="secondary-button" onClick={() => void cancelAnalysis()}>Cancel analysis</button>
+                  </>}
+                  {activeAnalysis.status === "completed" && analysisDraft && <>
+                    <div className="draft-summary"><strong>AI review ready</strong><p>{analysisDraft.summary}</p><div className="draft-counts"><span>{analysisDraft.steps.length} key moments</span><span>{analysisDraft.zoomSuggestions.length} zoom suggestions</span></div></div>
+                    <small>Generated with Google Gemini · {activeAnalysis.model}</small>
+                    {analysisDraft.warnings.length > 0 && <div className="inline-warning" role="status"><strong>Some optional enhancements were omitted</strong><ul>{analysisDraft.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>The tutorial steps are still available for review.</div>}
+                    <div className="analysis-actions"><button className="primary-button" onClick={() => void createEditableTimeline()} disabled={timelineBusy}>Open in editor</button><small>Key moments become steps on the timeline, with zoom suggestions you can apply or reject. Your recording is never changed.</small></div>
+                  </>}
+                  {activeAnalysis.status === "failed" && <div className="inline-warning">
+                    Analysis failed ({activeAnalysis.errorCode ?? "unknown error"}). Your original recording is unchanged. You can start another run.
+                    {activeAnalysis.errorCode === "GEMINI_SERVER_ERROR" && <p>Google Gemini is temporarily unavailable. Screenstory followed Google's Retry-After instruction, but Gemini remained unavailable after automatic retries. Your original recording is unchanged. Please try again later.</p>}
+                    {activeAnalysis.errorCode === "GEMINI_RETRY_DEFERRED" && <p>Google requested a retry delay longer than Screenstory's 60-second automatic retry window, or sent a delay value Screenstory could not safely interpret. Screenstory stopped instead of retrying early. Please try again later.</p>}
+                    {activeAnalysis.errorCode === "GEMINI_MODELS_UNAVAILABLE" && <p>Both the primary Gemini model and its approved fallback returned server errors after retries. The sampled frames remain in this project. Please try again later or choose another primary model.</p>}
+                    {["GEMINI_SERVER_ERROR", "GEMINI_RETRY_DEFERRED", "GEMINI_MODELS_UNAVAILABLE", "ANALYSIS_OUTPUT_INVALID", "ANALYSIS_SCHEMA_UNSUPPORTED", "GEMINI_RESPONSE_INVALID", "GEMINI_RESPONSE_EMPTY"].includes(activeAnalysis.errorCode ?? "") && activeProject && <p>Local provider diagnostics are saved at <code>{(activeProject.location ?? "<project folder>") + "/analysis/" + activeAnalysis.runId + "/provider-errors.jsonl"}</code>. The output-validation entries contain model, stage, and validation reason only; they do not include screenshots, workflow text, or the generated tutorial body. Share that file for diagnosis; never share your API key.</p>}
+                  </div>}
+                  {activeAnalysis.status === "cancelled" && <p>Analysis cancelled. Your original recording is unchanged.</p>}
+                </section>
+              )}
+
+              <details className="analysis-settings ai-settings" open={!geminiKeyConfigured || undefined}>
+                <summary className="section-heading"><div><span className="eyebrow">AI SETTINGS</span><h2>Gemini analysis</h2></div>
+                  <span className={geminiKeyConfigured ? "credential-pill ready" : "credential-pill"}>{geminiKeyConfigured ? "READY" : "SETUP REQUIRED"}</span></summary>
                 {!geminiKeyConfigured ? (
                   <div className="credential-form">
                     <p>Your key is stored in the Linux desktop credential store, not in the project or a plain-text file.</p>
@@ -969,246 +914,11 @@ export default function App() {
                     <option value="auto">Automatic</option><option value="en">English</option><option value="ar">العربية</option>
                   </select>
                 </div>
-              </section>
-
-              {activeAnalysis && (
-                <section className="analysis-progress-card">
-                  <div className="section-heading"><div><span className="eyebrow">ANALYSIS RUN</span><h2>{activeAnalysis.sourceFileName}</h2></div><span className={"analysis-status-pill " + activeAnalysis.status}>{activeAnalysis.status.replaceAll("_", " ")}</span></div>
-                  {activeAnalysis.status === "extracting_frames" && <>
-                    <p>Preparing up to 30 representative frames locally (roughly one per second). The original MP4 stays on this device.</p>
-                    <div className="progress-track"><span style={{ width: activeAnalysis.totalFrames ? (activeAnalysis.completedFrames / activeAnalysis.totalFrames * 100) + "%" : "4%" }} /></div>
-                    <small>{activeAnalysis.completedFrames} / {activeAnalysis.totalFrames || "…"} frames extracted</small>
-                  </>}
-                  {activeAnalysis.status === "awaiting_cloud_consent" && <>
-                    <p>Local frame preparation is complete. No data has been sent yet.</p>
-                    <div className="consent-details"><strong>Transfer review</strong><span>Provider: Google Gemini</span><span>Primary model: {activeAnalysis.primaryModel}</span>{activeAnalysis.primaryModel === "gemini-3.1-pro-preview" && <span>Billing: paid Gemini API tier required; not included in the Free tier.</span>}<span>Fallback model: {activeAnalysis.automaticFallback ? activeAnalysis.fallbackModel : "Disabled"}</span><span>Recording: {activeAnalysis.sourceFileName} · {formatDuration(activeAnalysis.durationSeconds ?? 0)}</span><span>Sampled frames: {activeAnalysis.completedFrames} · {(activeAnalysis.totalBytes / (1024 * 1024)).toFixed(2)} MiB</span><span>Workflow text: {activeAnalysis.workflowDescription.trim() ? "Included" : "None"}</span><b>Only sampled frames and the optional text are sent. The original MP4 is not uploaded.</b><small>Frames can still contain private information. Automatic redaction is not guaranteed.</small></div>
-                    <div className="analysis-actions"><button className="primary-button" onClick={() => void sendAnalysisToGemini()} disabled={!geminiKeyConfigured || analysisBusy}>Approve & send frames to Gemini</button><button className="secondary-button" onClick={() => void cancelAnalysis()}>Cancel run</button></div>
-                    {!geminiKeyConfigured && <small>Save a Gemini API key above before approving the transfer.</small>}
-                  </>}
-                  {activeAnalysis.status === "sending_to_provider" && <>
-                    <p>
-                      {activeAnalysis.model !== activeAnalysis.primaryModel
-                        ? "The primary model was unavailable. Screenstory is trying the fallback model " + activeAnalysis.model + "."
-                        : "Gemini is reviewing the approved sample frames and preparing evidence-linked tutorial steps."}
-                    </p>
-                    <div className="progress-track"><span className="indeterminate" /></div>
-                    <button className="secondary-button" onClick={() => void cancelAnalysis()}>Cancel analysis</button>
-                  </>}
-                  {activeAnalysis.status === "completed" && analysisDraft && <>
-                    <div className="draft-summary"><strong>AI draft ready for review</strong><p>{analysisDraft.summary}</p><div className="draft-counts"><span>{analysisDraft.steps.length} tutorial steps</span><span>{analysisDraft.zoomSuggestions.length} zoom suggestions</span></div></div>
-                    <small>Generated with Google Gemini · {activeAnalysis.model}</small>
-                    {analysisDraft.warnings.length > 0 && <div className="inline-warning" role="status"><strong>Some optional enhancements were omitted</strong><ul>{analysisDraft.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>The tutorial steps are still available for review.</div>}
-                    <div className="draft-step-list">{analysisDraft.steps.map((step, index) => <article className="draft-step" key={step.id}><span className="draft-index">{String(index + 1).padStart(2, "0")}</span><div><strong>{step.title}</strong><p>{step.description}</p><small>{formatDuration(step.startMs / 1000)} – {formatDuration(step.endMs / 1000)} · {step.evidenceFrameIds.length} evidence frames · {step.evidenceKind}</small></div></article>)}</div>
-                    <div className="analysis-actions"><button className="primary-button" onClick={() => void createEditableTimeline()} disabled={timelineBusy || timeline !== null}>Create editable timeline</button><small>Creates a separate versioned timeline. The AI draft and source video are untouched.</small></div>
-                    <small>This draft is not approved for rendering and does not overwrite your original recording.</small>
-                  </>}
-                  {activeAnalysis.status === "failed" && <div className="inline-warning">
-                    Analysis failed ({activeAnalysis.errorCode ?? "unknown error"}). Your original recording is unchanged. You can start another run.
-                    {activeAnalysis.errorCode === "GEMINI_SERVER_ERROR" && <p>Google Gemini is temporarily unavailable. Screenstory followed Google's Retry-After instruction, but Gemini remained unavailable after automatic retries. Your original recording is unchanged. Please try again later.</p>}
-                    {activeAnalysis.errorCode === "GEMINI_RETRY_DEFERRED" && <p>Google requested a retry delay longer than Screenstory's 60-second automatic retry window, or sent a delay value Screenstory could not safely interpret. Screenstory stopped instead of retrying early. Please try again later.</p>}
-                    {activeAnalysis.errorCode === "GEMINI_MODELS_UNAVAILABLE" && <p>Both the primary Gemini model and its approved fallback returned server errors after retries. The sampled frames remain in this project. Please try again later or choose another primary model.</p>}
-                    {["GEMINI_SERVER_ERROR", "GEMINI_RETRY_DEFERRED", "GEMINI_MODELS_UNAVAILABLE", "ANALYSIS_OUTPUT_INVALID", "ANALYSIS_SCHEMA_UNSUPPORTED", "GEMINI_RESPONSE_INVALID", "GEMINI_RESPONSE_EMPTY"].includes(activeAnalysis.errorCode ?? "") && activeProject && <p>Local provider diagnostics are saved at <code>~/Videos/Screenstory/Projects/{activeProject.id}/analysis/{activeAnalysis.runId}/provider-errors.jsonl</code>. The new output-validation entries contain model, stage, and validation reason only; they do not include screenshots, workflow text, or the generated tutorial body. Share that file for diagnosis; never share your API key.</p>}
-                  </div>}
-                  {activeAnalysis.status === "cancelled" && <p>Analysis cancelled. Your original recording is unchanged.</p>}
-                </section>
-              )}
-
-              {timeline && (
-                <section className="timeline-editor-card">
-                  <div className="section-heading"><div><span className="eyebrow">VERSIONED TIMELINE</span><h2>Edit tutorial steps</h2><p>{timeline.sourceFileName} · {timeline.steps.length} steps · revision {timeline.revision}</p></div><span className="analysis-status-pill completed">LOCAL DRAFT</span></div>
-                  <div className="timeline-toolbar">
-                    <button className="secondary-button" onClick={() => void reloadTimeline()} disabled={timelineBusy}>Reload latest</button>
-                    <button className="secondary-button" onClick={sortTimelineSteps} disabled={timelineBusy}>Sort by start time</button>
-                    <button className="primary-button" onClick={() => void saveTimeline()} disabled={timelineBusy}>{timelineBusy ? "Saving…" : "Save revision"}</button>
-                    <button className="primary-button export-button" onClick={() => void startExport()} disabled={timelineBusy || renderBusy || timelineDirty || capture.isRecording || (!!renderStatus && !["completed", "failed", "cancelled", "interrupted", "missing"].includes(renderStatus.status))}>{renderBusy ? "Preparing…" : "Export MP4"}</button>
-                  </div>
-                  <div className="timeline-step-list">
-                    {timeline.steps.map((step, index) => (
-                      <article className="timeline-step-card" key={step.id}>
-                        <div className="timeline-step-top"><span className="draft-index">{String(index + 1).padStart(2, "0")}</span><span className={"timeline-origin " + step.origin}>{step.origin === "ai" ? "AI SUGGESTED" : "MANUAL"}</span><button className="text-button danger-text" onClick={() => removeTimelineStep(index)} disabled={timelineBusy || timeline.steps.length <= 1}>Remove</button></div>
-                        <label className="field-label" htmlFor={"timeline-title-" + step.id}>Step title</label>
-                        <input id={"timeline-title-" + step.id} className="timeline-text-input" value={step.title} maxLength={160} onChange={(event) => updateTimelineStep(index, { title: event.target.value })} />
-                        <label className="field-label" htmlFor={"timeline-description-" + step.id}>Description</label>
-                        <textarea id={"timeline-description-" + step.id} className="timeline-textarea" value={step.description} maxLength={1200} onChange={(event) => updateTimelineStep(index, { description: event.target.value })} />
-                        <div className="timeline-time-grid">
-                          <label>Start (ms)<input type="number" min={0} max={timeline.sourceDurationMs} step={100} value={step.startMs} onChange={(event) => updateTimelineStep(index, { startMs: Number(event.target.value) })} /></label>
-                          <label>End (ms)<input type="number" min={0} max={timeline.sourceDurationMs} step={100} value={step.endMs} onChange={(event) => updateTimelineStep(index, { endMs: Number(event.target.value) })} /></label>
-                          <span>{formatDuration(step.startMs / 1000)} – {formatDuration(step.endMs / 1000)}</span>
-                        </div>
-                        <div className="timeline-evidence">{step.origin === "ai" ? (step.evidenceFrameIds.length + " evidence frames · confidence " + (step.confidence ?? 0).toFixed(2)) : "User-authored step · no AI evidence"}</div>
-                      </article>
-                    ))}
-                  </div>
-                  <div className="timeline-footer"><button className="secondary-button" onClick={addTimelineStep} disabled={timelineBusy || timeline.steps.length >= 60}>＋ Add manual step</button><span>Changes are local until you save a new revision.</span></div>
-                  <section className="timeline-tools-section">
-                    <div className="section-heading"><div><span className="eyebrow">CAMERA MOVEMENT</span><h3>Zoom suggestions</h3></div><button className="secondary-button compact" onClick={addManualZoom} disabled={timelineBusy}>＋ Manual zoom</button></div>
-                    {timeline.zoomSegments.length === 0 && <p className="timeline-muted">No AI zoom suggestions were generated. You can add a manual zoom focus.</p>}
-                    {timeline.zoomSegments.map((zoom, index) => (
-                      <article className="zoom-editor-card" key={zoom.id}>
-                        <div className="timeline-step-top"><strong>{zoom.origin === "ai" ? "AI zoom suggestion" : "Manual zoom"}</strong><span className={"zoom-state " + zoom.approvalStatus}>{zoom.approvalStatus.toUpperCase()}</span><button className="text-button danger-text" onClick={() => removeTimelineZoom(index)} disabled={timelineBusy}>Remove</button></div>
-                        {zoom.origin === "ai" && <p className="timeline-muted">{zoom.rationale} · {zoom.evidenceFrameIds.length} evidence frames</p>}
-                        <div className="timeline-time-grid">
-                          <label>Start ms<input type="number" min={0} max={timeline.sourceDurationMs} value={zoom.startMs} onChange={(event) => updateTimelineZoom(index, { startMs: Number(event.target.value) })} /></label>
-                          <label>End ms<input type="number" min={0} max={timeline.sourceDurationMs} value={zoom.endMs} onChange={(event) => updateTimelineZoom(index, { endMs: Number(event.target.value) })} /></label>
-                          <label>Scale<input type="number" min={1} max={3} step={0.1} value={zoom.targetScale} onChange={(event) => updateTimelineZoom(index, { targetScale: Number(event.target.value) })} /></label>
-                          <label>Transition ms<input type="number" min={0} max={1500} step={50} value={zoom.transitionDurationMs} onChange={(event) => updateTimelineZoom(index, { transitionDurationMs: Number(event.target.value) })} /></label>
-                        </div>
-                        <div className="timeline-time-grid zoom-geometry">
-                          <label>Region X<input type="number" min={0} max={1} step={0.01} value={zoom.x} onChange={(event) => updateTimelineZoom(index, { x: Number(event.target.value) })} /></label>
-                          <label>Region Y<input type="number" min={0} max={1} step={0.01} value={zoom.y} onChange={(event) => updateTimelineZoom(index, { y: Number(event.target.value) })} /></label>
-                          <label>Width<input type="number" min={0.01} max={1} step={0.01} value={zoom.width} onChange={(event) => updateTimelineZoom(index, { width: Number(event.target.value) })} /></label>
-                          <label>Height<input type="number" min={0.01} max={1} step={0.01} value={zoom.height} onChange={(event) => updateTimelineZoom(index, { height: Number(event.target.value) })} /></label>
-                        </div>
-                        {zoom.origin === "ai" && <div className="analysis-actions">
-                          <button className="secondary-button compact" onClick={() => updateTimelineZoom(index, { approvalStatus: "accepted" })} disabled={timelineBusy || zoom.approvalStatus === "accepted"}>Accept zoom</button>
-                          <button className="secondary-button compact" onClick={() => updateTimelineZoom(index, { approvalStatus: "rejected" })} disabled={timelineBusy || zoom.approvalStatus === "rejected"}>Reject suggestion</button>
-                          {zoom.approvalStatus !== "pending" && <button className="text-button" onClick={() => updateTimelineZoom(index, { approvalStatus: "pending" })} disabled={timelineBusy}>Reset to pending</button>}
-                        </div>}
-                      </article>
-                    ))}
-                  </section>
-
-                  <section className="timeline-tools-section">
-                    <div className="section-heading"><div><span className="eyebrow">ON-SCREEN TEXT</span><h3>Captions</h3></div><button className="secondary-button compact" onClick={addTimelineAnnotation} disabled={timelineBusy}>＋ Add caption</button></div>
-                    {timeline.annotations.length > 0 && (
-                      <div className="caption-bulk-toolbar">
-                        <div className="caption-bulk-heading">
-                          <div><strong>Apply one style to every caption</strong><small>Set the shared size and colors. You can still customize any caption below.</small></div>
-                          <span>{timeline.annotations.length} captions</span>
-                        </div>
-                        <div className="caption-bulk-controls">
-                          <label>Text size
-                            <input aria-label="All captions font size" type="number" min={12} max={72} value={bulkCaptionFontSize}
-                              onChange={(event) => setBulkCaptionFontSize(Number(event.target.value))} />
-                          </label>
-                          <label>Text color
-                            <input aria-label="All captions text color" type="color" value={bulkCaptionTextColor}
-                              onChange={(event) => setBulkCaptionTextColor(event.target.value)} />
-                          </label>
-                          <label>Background color
-                            <input aria-label="All captions background color" type="color" value={bulkCaptionBackgroundColor}
-                              onChange={(event) => setBulkCaptionBackgroundColor(event.target.value)} />
-                          </label>
-                          <label className="caption-opacity-control">Background opacity
-                            <input aria-label="All captions background opacity" type="range" min={10} max={100} step={5}
-                              value={bulkCaptionBackgroundOpacity} onChange={(event) => setBulkCaptionBackgroundOpacity(Number(event.target.value))} />
-                            <span>{bulkCaptionBackgroundOpacity}%</span>
-                          </label>
-                          <button className="primary-button" type="button" onClick={applyStyleToAllCaptions} disabled={timelineBusy}>
-                            Apply to all captions
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                    {timeline.annotations.length === 0 && <p className="timeline-muted">Captions will appear here automatically when tutorial steps are created. You can also add one manually.</p>}
-                    {timeline.annotations.map((annotation, index) => (
-                      <article className="zoom-editor-card" key={annotation.id}>
-                        <div className="timeline-step-top"><strong>Caption {index + 1}</strong><span className={"timeline-origin " + annotation.origin}>{annotation.origin === "ai" ? "AI GENERATED" : "MANUAL"}</span><button className="text-button danger-text" onClick={() => removeTimelineAnnotation(index)} disabled={timelineBusy}>Remove</button></div>
-                        <label className="field-label" htmlFor={"annotation-text-" + annotation.id}>Caption text</label>
-                        <textarea id={"annotation-text-" + annotation.id} className="timeline-textarea" maxLength={500} value={annotation.text} onChange={(event) => updateTimelineAnnotation(index, { text: event.target.value })} />
-                        <div className="timeline-time-grid">
-                          <label>Start ms<input type="number" min={0} max={timeline.sourceDurationMs} value={annotation.startMs} onChange={(event) => updateTimelineAnnotation(index, { startMs: Number(event.target.value) })} /></label>
-                          <label>End ms<input type="number" min={0} max={timeline.sourceDurationMs} value={annotation.endMs} onChange={(event) => updateTimelineAnnotation(index, { endMs: Number(event.target.value) })} /></label>
-                          <label>Font px<input type="number" min={12} max={72} value={annotation.fontSize} onChange={(event) => updateTimelineAnnotation(index, { fontSize: Number(event.target.value) })} /></label>
-                        </div>
-                        <div className="annotation-options-grid">
-                          <label>Language<select value={annotation.language} onChange={(event) => updateTimelineAnnotation(index, { language: event.target.value as TimelineAnnotation["language"] })}><option value="ar">Arabic</option><option value="en">English</option><option value="mixed">Mixed</option></select></label>
-                          <label>Direction<select value={annotation.direction} onChange={(event) => updateTimelineAnnotation(index, { direction: event.target.value as TimelineAnnotation["direction"] })}><option value="auto">Automatic</option><option value="rtl">RTL</option><option value="ltr">LTR</option></select></label>
-                          <label>Alignment<select value={annotation.alignment} onChange={(event) => updateTimelineAnnotation(index, { alignment: event.target.value as TimelineAnnotation["alignment"] })}><option value="right">Right</option><option value="center">Center</option><option value="left">Left</option></select></label>
-                        </div>
-                        <div className="timeline-time-grid">
-                          <label>X<input type="number" min={0} max={1} step={0.01} value={annotation.x} onChange={(event) => updateTimelineAnnotation(index, { x: Number(event.target.value) })} /></label>
-                          <label>Y<input type="number" min={0} max={1} step={0.01} value={annotation.y} onChange={(event) => updateTimelineAnnotation(index, { y: Number(event.target.value) })} /></label>
-                          <label>Max width<input type="number" min={0.1} max={1} step={0.01} value={annotation.maxWidth} onChange={(event) => updateTimelineAnnotation(index, { maxWidth: Number(event.target.value) })} /></label>
-                        </div>
-                        <div className="annotation-options-grid caption-color-controls">
-                          <label>Text color
-                            <input type="color" aria-label={"Caption " + (index + 1) + " text color"} value={annotation.foreground.slice(0, 7)}
-                              onChange={(event) => updateTimelineAnnotation(index, { foreground: event.target.value })} />
-                          </label>
-                          <label>Background color
-                            <input type="color" aria-label={"Caption " + (index + 1) + " background color"} value={annotation.background.slice(0, 7)}
-                              onChange={(event) => updateTimelineAnnotation(index, { background: colorWithOpacity(event.target.value, colorOpacityPercent(annotation.background)) })} />
-                          </label>
-                          <label>Background opacity
-                            <input type="range" min={10} max={100} step={5} aria-label={"Caption " + (index + 1) + " background opacity"}
-                              value={colorOpacityPercent(annotation.background)}
-                              onChange={(event) => updateTimelineAnnotation(index, { background: colorWithOpacity(annotation.background.slice(0, 7), Number(event.target.value)) })} />
-                          </label>
-                        </div>
-                      </article>
-                    ))}
-                    {timelineDirty && <div className="pending-zoom-note">You have unsaved timeline edits. Save a new revision before exporting; the source recording is never changed.</div>}
-                    {renderStatus && (
-                      <section className="render-progress-card" aria-live="polite">
-                        <div className="section-heading">
-                          <div><span className="eyebrow">MP4 EXPORT · REVISION {renderStatus.timelineRevision}</span><h3>{renderStatus.outputFileName}</h3></div>
-                          <span className={"analysis-status-pill " + renderStatus.status}>{renderStatus.status.replaceAll("_", " ")}</span>
-                        </div>
-                        <div className="progress-track"><span style={{ width: renderStatus.progress + "%" }} /></div>
-                        <small>{renderStatus.status === "completed" ? "Export verified · " + (renderStatus.outputSizeBytes / (1024 * 1024)).toFixed(1) + " MiB" : renderStatus.status === "failed" ? "Export failed · " + (renderStatus.errorCode ?? "unknown error") : renderStatus.status === "cancelled" ? "Export cancelled. No partial MP4 was kept." : renderStatus.status === "interrupted" ? "Screenstory closed during export. The partial MP4 was removed; your source and timeline are safe." : renderStatus.status === "missing" ? "The export file is no longer present. You can render this saved revision again." : renderStatus.progress + "% · Processing source video"}</small>
-                        {renderStatus.status === "completed" && renderStatus.outputPath && <div className="export-result"><strong>Your tutorial is ready</strong><p>{renderStatus.outputPath}</p><span>{renderStatus.activeZoomCount} zoom effects · {renderStatus.annotationCount} captions · {renderStatus.hasAudio ? "source audio preserved" : "no source audio"}</span>
-                          <video className="tutorial-preview" controls preload="metadata" src={convertFileSrc(renderStatus.outputPath)} />
-                        </div>}
-                        {!["completed", "failed", "cancelled", "interrupted", "missing"].includes(renderStatus.status) && <div className="analysis-actions"><button className="secondary-button compact" onClick={() => void cancelExport()} disabled={renderBusy}>Cancel export</button></div>}
-                      </section>
-                    )}
-
-                  </section>
-                </section>
-              )}
-
-              <section className="record-card">
-                <div className="record-card-heading"><div><span className="eyebrow">RECORDING STUDIO</span><h2>Capture your workflow</h2><p>Full desktop · X11 · 30 FPS · MP4</p></div>
-                  <span className={"recording-state " + (capture.isRecording ? "live" : "")}><i />{capture.isRecording ? "RECORDING" : "READY"}</span></div>
-                <div className="capture-source-picker">
-                  <div className="capture-source-heading">
-                    <label htmlFor="capture-source">Capture source</label>
-                    <button type="button" className="text-button" onClick={() => void refreshCaptureSources().catch((reason) => setError(friendlyError(reason)))} disabled={capture.isRecording || busy}>
-                      Refresh sources
-                    </button>
-                  </div>
-                  <select id="capture-source" value={selectedCaptureSourceId}
-                    onChange={(event) => setSelectedCaptureSourceId(event.target.value)}
-                    disabled={capture.isRecording || busy || loading || availableCaptureSources.length === 0}>
-                    {captureSources.length === 0 && <option value="">No capture sources detected</option>}
-                    {captureSources.map((source) => (
-                      <option key={source.id} value={source.id} disabled={!source.isAvailable}>
-                        {source.name}{source.appHint ? " · " + source.appHint : ""}{source.isMinimized ? " · minimized" : ""}
-                      </option>
-                    ))}
-                  </select>
-                  {captureSources.some((source) => source.backend === "portal-pipewire") && <p className="capture-source-note">This desktop is using Wayland. Portal/PipeWire recording is not enabled in this build yet.</p>}
-                  {captureSources.length > 0 && availableCaptureSources.length === 0 && <p className="capture-source-note">No supported X11 capture source is currently available.</p>}
-                  <p className="capture-source-note">Window geometry is fixed when recording starts. If the selected window closes, minimizes, or resizes, Screenstory finalizes the captured portion.</p>
-                </div>
-                <div className="capture-preview"><div className="capture-window"><div className="capture-window-top"><span /><span /><span /></div>
-                  <div className="capture-center"><span className={"capture-pulse " + (capture.isRecording ? "active" : "")} />
-                    <strong>{capture.isRecording ? formatDuration(elapsedSeconds) : "Ready when you are"}</strong>
-                    <small>{capture.isRecording ? capture.fileName : (selectedCaptureSource?.name ?? "Choose a capture source above.")}</small></div></div></div>
-                <div className="record-controls">
-                  {capture.isRecording ? <button className="stop-button" onClick={() => void stopRecording()} disabled={busy}><span className="stop-square" />{busy ? "Finalizing MP4…" : "Stop & save"}</button>
-                    : <button className="record-button" onClick={() => void startRecording()} disabled={busy || loading || !selectedCaptureSource?.isAvailable}><span className="record-circle" />{busy ? "Starting…" : ffmpeg?.status === "missing" ? "Set up & start recording" : "Start recording"}</button>}
-                  <span className="record-hint">{capture.isRecording ? "Keep Screenstory open until the MP4 is finalized." : "Recording begins after you press Start. Nothing is captured before then."}</span>
-                </div>
-
-              </section>
-              <section className="recordings-card"><div className="section-heading"><div><span className="eyebrow">PROJECT LIBRARY</span><h2>Recordings</h2></div><span className="count-pill">{recordings.length}</span></div>
-                {recordings.length === 0 ? <div className="recordings-empty"><span className="empty-video-icon">▹</span><strong>No recordings yet</strong><p>Your saved desktop recordings will appear here.</p></div>
-                  : <div className="recording-list">{recordings.map((recording) => <div className="recording-row" key={recording.id}>
-                    <div className="recording-file-icon">MP4</div>
-                    <div className="recording-details"><strong>{recording.fileName}</strong><span>{formatDate(recording.createdAt)} · {formatDuration(recording.durationSeconds)}{recording.captureSourceName ? " · " + recording.captureSourceName : ""}</span></div>
-                    {recording.hasTimeline
-                      ? <button className="secondary-button compact" onClick={() => void openTimeline(recording)} disabled={timelineBusy || busy}>Open timeline</button>
-                      : <span className="timeline-missing" title="Run a successful Gemini analysis, then create an editable timeline from its draft.">No timeline yet</span>}
-                    <button className="analysis-button" onClick={() => void startAnalysis(recording)} disabled={analysisBusy || busy || capture.isRecording || (activeAnalysis !== null && !["completed", "failed", "cancelled", "interrupted", "missing"].includes(activeAnalysis.status))}>Analyze</button>
-                    <button className="delete-recording-button" onClick={() => void deleteRecording(recording)} disabled={busy || capture.isRecording || renderInProgress} aria-label={"Delete recording " + recording.fileName} title="Delete recording and its related data">Delete</button>
-                    <span className="saved-label">SAVED</span>
-                  </div>)}</div>}
-              </section>
+              </details>
             </div>
           )}
           {loading && <div className="loading-line">Loading your local workspace…</div>}
+          </>)}
         </section>
       </div>
       <footer className="statusbar"><span><i className="status-dot ready" />{appInfo ? "Native core connected" : "Connecting to native core…"}</span>
@@ -1216,3 +926,13 @@ export default function App() {
     </main>
   );
 }
+
+const ANALYSIS_STATUS_LABELS: Record<string, string> = {
+  extracting_frames: "Preparing frames",
+  awaiting_cloud_consent: "Waiting for your approval",
+  sending_to_provider: "Analyzing",
+  validating_output: "Checking results",
+  completed: "Ready",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};

@@ -5,6 +5,7 @@ mod timeline;
 mod render;
 mod capture;
 mod storage;
+mod media;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -159,6 +160,10 @@ struct RecordingStarted {
     file_name: String,
     started_at_ms: u64,
 }
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
@@ -238,13 +243,9 @@ fn forget_project(project_id: String) -> Result<(), AppError> {
         .map_err(|message| AppError::new("PROJECT_FORGET_REFUSED", message))
 }
 fn db_connection(project_dir: &Path) -> Result<Connection, AppError> {
-    }
-    Ok(connection)
-}
-fn project_summary(connection: &Connection, directory: &Path) -> Result<ProjectSummary, AppError> {
-    let (id, name, created_at, updated_at): (String, String, String, String) = connection
-        .query_row(
-            "SELECT id, name, created_at, updated_at FROM project LIMIT 1",
+    let connection = Connection::open(project_dir.join("project.sqlite")).map_err(|_| {
+        AppError::new(
+            "PROJECT_DATABASE_ERROR",
             "Could not open this project database.",
         )
     })?;
@@ -265,14 +266,12 @@ fn project_summary(connection: &Connection, directory: &Path) -> Result<ProjectS
     let columns = {
         let mut statement = connection.prepare("PRAGMA table_info(recordings)")
             .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "Could not inspect recording metadata."))?;
-        created_at,
-        updated_at,
-        recordings_count: count.max(0) as u64,
-        location: directory.to_string_lossy().into_owned(),
-        available: true,
-    })
-}
-fn ensure_no_active_render(state: &AppState) -> Result<(), AppError> {
+        let rows = statement.query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "Could not inspect recording metadata."))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "Could not inspect recording metadata."))?
+    };
+    for (column, declaration) in [
         ("capture_backend", "capture_backend TEXT NOT NULL DEFAULT 'x11'"),
         ("capture_source_type", "capture_source_type TEXT NOT NULL DEFAULT 'display'"),
         ("capture_source_name", "capture_source_name TEXT NOT NULL DEFAULT 'Entire desktop'"),
@@ -284,7 +283,7 @@ fn ensure_no_active_render(state: &AppState) -> Result<(), AppError> {
     }
     Ok(connection)
 }
-fn project_summary(connection: &Connection) -> Result<ProjectSummary, AppError> {
+fn project_summary(connection: &Connection, directory: &Path) -> Result<ProjectSummary, AppError> {
     let (id, name, created_at, updated_at): (String, String, String, String) = connection
         .query_row(
             "SELECT id, name, created_at, updated_at FROM project LIMIT 1",
@@ -303,22 +302,21 @@ fn project_summary(connection: &Connection) -> Result<ProjectSummary, AppError> 
             AppError::new(
                 "PROJECT_DATABASE_ERROR",
                 "Could not read this project's recordings.",
-            .all(|c| c == 'p' || c == '-' || c.is_ascii_digit())
+            )
+        })?;
+    Ok(ProjectSummary {
+        id,
+        name,
+        created_at,
+        updated_at,
+        recordings_count: count.max(0) as u64,
+        location: directory.to_string_lossy().into_owned(),
+        available: true,
+    })
 }
-fn resolve_project_dir(id: &str) -> Result<PathBuf, AppError> {
-    resolve_project_dir_in(&storage_paths()?, id)
-}
-fn resolve_project_dir_in(paths: &storage::StoragePaths, id: &str) -> Result<PathBuf, AppError> {
-    if !valid_project_id(id) {
-        return Err(AppError::new("INVALID_PROJECT_ID", "That project identifier is not valid."));
-    }
-    let directory = storage::resolve_project(paths, id)
-        .map_err(|message| AppError::new("PROJECT_NOT_FOUND", message))?;
-    let connection = db_connection(&directory)?;
-    if project_summary(&connection, &directory)?.id != id {
-        return Err(AppError::new("PROJECT_ID_MISMATCH", "The project identifier does not match its metadata."));
-    }
-    Ok(directory)
+fn ensure_no_active_render(state: &AppState) -> Result<(), AppError> {
+    let active = state.render_cancellations.lock().map_err(|_| {
+        AppError::new("STATE_LOCK_ERROR", "Render state is temporarily unavailable.")
     })?;
     if !active.is_empty() {
         return Err(AppError::new(
@@ -352,13 +350,16 @@ fn valid_project_id(id: &str) -> bool {
             .all(|c| c == 'p' || c == '-' || c.is_ascii_digit())
 }
 fn resolve_project_dir(id: &str) -> Result<PathBuf, AppError> {
+    resolve_project_dir_in(&storage_paths()?, id)
+}
+fn resolve_project_dir_in(paths: &storage::StoragePaths, id: &str) -> Result<PathBuf, AppError> {
     if !valid_project_id(id) {
         return Err(AppError::new("INVALID_PROJECT_ID", "That project identifier is not valid."));
     }
-    let directory = storage::resolve_project(id)
+    let directory = storage::resolve_project(paths, id)
         .map_err(|message| AppError::new("PROJECT_NOT_FOUND", message))?;
     let connection = db_connection(&directory)?;
-    if project_summary(&connection)?.id != id {
+    if project_summary(&connection, &directory)?.id != id {
         return Err(AppError::new("PROJECT_ID_MISMATCH", "The project identifier does not match its metadata."));
     }
     Ok(directory)
@@ -798,6 +799,58 @@ fn install_dependency_blocking(
     run_apt_operation(
         dependency_id,
         &app,
+        &install_args,
+        &format!("Installing packages: {}…", packages.join(", ")),
+    )?;
+
+    let updated = dependency_report();
+    if updated.dependencies.iter().find(|item| item.id == dependency_id)
+        .is_some_and(|item| item.status == "available")
+    {
+        let _ = app.emit("dependency-install-output", DependencyInstallEvent {
+            dependency_id: dependency_id.to_string(),
+            stream: "status".to_string(),
+            line: "Installation verified successfully.".to_string(),
+        });
+        Ok(updated)
+    } else {
+        Err(AppError::new(
+            "DEPENDENCY_INSTALL_UNVERIFIED",
+            "The package manager finished, but the requested capability is still unavailable. Recheck the package installation and the FFmpeg build features.",
+        ))
+    }
+}
+
+#[tauri::command]
+async fn install_dependency(
+    dependency_id: String,
+    app: AppHandle,
+) -> Result<DependencyReport, AppError> {
+    tauri::async_runtime::spawn_blocking(move || install_dependency_blocking(&dependency_id, app))
+        .await
+        .map_err(|_| AppError::new(
+            "DEPENDENCY_INSTALL_FAILED",
+            "The system dependency installation task could not be completed.",
+        ))?
+}
+
+#[cfg(test)]
+fn parse_xrandr_size(output: &str) -> Option<(u32, u32)> {
+    let dimensions = output.split("current ").nth(1)?.split(',').next()?;
+    let mut parts = dimensions.split_whitespace();
+    let width = parts.next()?.parse().ok()?;
+    if parts.next()? != "x" {
+        return None;
+    }
+    let height = parts.next()?.parse().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+#[tauri::command]
+fn get_app_info() -> AppInfo {
+    AppInfo {
         name: "Screenstory",
         version: env!("CARGO_PKG_VERSION"),
         runtime: "Tauri",
@@ -808,15 +861,9 @@ fn install_dependency_blocking(
     }
 }
 #[tauri::command]
-        .is_some_and(|item| item.status == "available")
-    {
-        let _ = app.emit("dependency-install-output", DependencyInstallEvent {
-            dependency_id: dependency_id.to_string(),
-            stream: "status".to_string(),
-            line: "Installation verified successfully.".to_string(),
-        });
-        Ok(updated)
-    } else {
+fn check_dependencies() -> DependencyReport {
+    dependency_report()
+}
 
 #[tauri::command]
 fn list_projects() -> Result<Vec<ProjectSummary>, AppError> {
@@ -850,7 +897,11 @@ fn list_projects() -> Result<Vec<ProjectSummary>, AppError> {
     Ok(projects)
 }
 #[tauri::command]
-    if width == 0 || height == 0 {
+fn get_active_project(state: State<'_, AppState>) -> Result<Option<ProjectSummary>, AppError> {
+    let active = state.active_project.lock().map_err(|_| {
+        AppError::new(
+            "STATE_LOCK_ERROR",
+            "Project state is temporarily unavailable.",
         )
     })?;
     match active.as_ref() {
@@ -858,20 +909,20 @@ fn list_projects() -> Result<Vec<ProjectSummary>, AppError> {
         None => Ok(None),
     }
 }
-        name: "Screenstory",
-        version: env!("CARGO_PKG_VERSION"),
-        runtime: "Tauri",
+#[tauri::command]
+fn create_project(name: String, state: State<'_, AppState>) -> Result<ProjectSummary, AppError> {
+    let recording = state.recording.lock().map_err(|_| {
+        AppError::new(
+            "STATE_LOCK_ERROR",
+            "Recording state is temporarily unavailable.",
+        )
+    })?;
+    if recording.is_some() {
+        return Err(AppError::new(
+            "RECORDING_IN_PROGRESS",
+            "Stop the current recording before creating another project.",
+        ));
     }
-}
-#[tauri::command]
-fn check_dependencies() -> DependencyReport {
-    dependency_report()
-}
-
-#[tauri::command]
-fn list_projects() -> Result<Vec<ProjectSummary>, AppError> {
-    let roots = storage::project_roots()
-        .map_err(|message| AppError::new("PROJECTS_FOLDER_ERROR", message))?;
     drop(recording);
     ensure_no_active_render(&state)?;
     let name = validate_project_name(&name)?;
@@ -895,47 +946,7 @@ fn create_project_folder(root: &Path, name: &str) -> Result<(ProjectSummary, Pat
     let mut created = None;
     let mut project_id = String::new();
     for attempt in 0..5_u64 {
-                    let _ = storage::register_project(&summary.id, &directory);
-                    projects_by_id.insert(summary.id.clone(), summary);
-                }
-            }
-        }
-    }
-    let mut projects: Vec<_> = projects_by_id.into_values().collect();
-    projects.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(projects)
-}
-#[tauri::command]
-fn get_active_project(state: State<'_, AppState>) -> Result<Option<ProjectSummary>, AppError> {
-    let active = state.active_project.lock().map_err(|_| {
-        AppError::new(
-            "STATE_LOCK_ERROR",
-            "Project state is temporarily unavailable.",
-        )
-    })?;
-    match active.as_ref() {
-        Some(directory) => Ok(Some(project_summary(&db_connection(directory)?)?)),
-        None => Ok(None),
-    }
-}
-#[tauri::command]
-fn create_project(name: String, state: State<'_, AppState>) -> Result<ProjectSummary, AppError> {
-    let recording = state.recording.lock().map_err(|_| {
-        AppError::new(
-            "STATE_LOCK_ERROR",
-            "Recording state is temporarily unavailable.",
-        )
-    })?;
-                    "Could not save the new project's metadata.",
-                )
-            })?;
-        project_summary(&connection, &directory)
-    })();
-    match result {
-        Ok(summary) => Ok((summary, directory)),
-        Err(error) => {
-            let _ = fs::remove_dir_all(&directory);
-            Err(error)
+        project_id = format!("p{}-{}", now_ms() + attempt, std::process::id());
         let candidate = root.join(&project_id);
         match fs::create_dir(&candidate) {
             Ok(()) => {
@@ -950,13 +961,12 @@ fn create_project(name: String, state: State<'_, AppState>) -> Result<ProjectSum
                 ))
             }
         }
-fn open_project(
-    project_id: String,
-    state: State<'_, AppState>,
-    app: AppHandle,
-) -> Result<ProjectSummary, AppError> {
-    let recording = state.recording.lock().map_err(|_| {
+    }
+    let directory = created.ok_or_else(|| {
         AppError::new(
+            "PROJECT_CREATE_FAILED",
+            "Could not allocate a unique project folder. Try again.",
+        )
     })?;
     let result = (|| {
         for folder in ["recordings", "analysis", "timeline", "assets", "exports"] {
@@ -966,36 +976,24 @@ fn open_project(
                     "Could not initialize the project folders.",
                 )
             })?;
-    drop(recording);
-    ensure_no_active_render(&state)?;
-    let directory = resolve_project_dir(&project_id)?;
-    // Authorize media playback for this project even if its drive was mounted after startup.
-    let _ = app.asset_protocol_scope().allow_directory(&directory, true);
-    render::recover_interrupted_renders(&directory)?;
-    let summary = project_summary(&db_connection(&directory)?, &directory)?;
-    *state.active_project.lock().map_err(|_| {
-        AppError::new(
-            "STATE_LOCK_ERROR",
+        }
+        let connection = db_connection(&directory)?;
+        let timestamp = now_ms().to_string();
+        connection
+            .execute(
+                "INSERT INTO project (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+                params![project_id, name, timestamp],
+            )
             .map_err(|_| {
                 AppError::new(
                     "PROJECT_CREATE_FAILED",
                     "Could not save the new project's metadata.",
                 )
             })?;
-        project_summary(&connection)
+        project_summary(&connection, &directory)
     })();
     match result {
-        Ok(summary) => {
-            storage::register_project(&summary.id, &directory)
-                .map_err(|message| AppError::new("STORAGE_CATALOG_FAILED", message))?;
-            *state.active_project.lock().map_err(|_| {
-                AppError::new(
-                    "STATE_LOCK_ERROR",
-                    "Project state is temporarily unavailable.",
-                )
-            })? = Some(directory);
-            Ok(summary)
-        }
+        Ok(summary) => Ok((summary, directory)),
         Err(error) => {
             let _ = fs::remove_dir_all(&directory);
             Err(error)
@@ -1006,6 +1004,7 @@ fn open_project(
 fn open_project(
     project_id: String,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<ProjectSummary, AppError> {
     let recording = state.recording.lock().map_err(|_| {
         AppError::new(
@@ -1022,8 +1021,10 @@ fn open_project(
     drop(recording);
     ensure_no_active_render(&state)?;
     let directory = resolve_project_dir(&project_id)?;
+    // Authorize media playback for this project even if its drive was mounted after startup.
+    let _ = app.asset_protocol_scope().allow_directory(&directory, true);
     render::recover_interrupted_renders(&directory)?;
-    let summary = project_summary(&db_connection(&directory)?)?;
+    let summary = project_summary(&db_connection(&directory)?, &directory)?;
     *state.active_project.lock().map_err(|_| {
         AppError::new(
             "STATE_LOCK_ERROR",
@@ -1305,13 +1306,25 @@ fn delete_recording(recording_id: String, state: State<'_, AppState>) -> Result<
                     "RECORDING_DELETE_FAILED", "The render cache could not be removed.")?;
             }
         }
-        return Err(AppError::new("ANALYSIS_IN_PROGRESS", "Cancel or finish AI analysis before deleting this project."));
     }
 
-    remove_project_folder(&storage_paths()?, &project_id, &project_dir)?;
+    fs::remove_file(&recording_path).map_err(|_| AppError::new(
+        "RECORDING_DELETE_FAILED",
+        "The original recording could not be deleted. Check file permissions and retry.",
+    ))?;
 
-    let mut active = state.active_project.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?;
+    let mut connection = db_connection(&project_dir)?;
+    let transaction = connection.transaction()
+        .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "The project could not acquire the delete lock."))?;
+    transaction.execute("DELETE FROM render_runs WHERE recording_id=?1", params![recording_id])
+        .map_err(|_| AppError::new("RENDER_DATABASE_ERROR", "The recording's export history could not be removed."))?;
+    transaction.execute("DELETE FROM timelines WHERE recording_id=?1", params![recording_id])
+        .map_err(|_| AppError::new("TIMELINE_DATABASE_ERROR", "The recording's timeline index could not be removed."))?;
+    transaction.execute("DELETE FROM analysis_runs WHERE recording_id=?1", params![recording_id])
+        .map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The recording's analysis history could not be removed."))?;
+    transaction.execute("DELETE FROM recordings WHERE id=?1", params![recording_id])
+        .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "The recording could not be removed from the project library."))?;
+    transaction.execute("UPDATE project SET updated_at=?1", params![now_ms().to_string()])
         .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "The project timestamp could not be updated."))?;
     transaction.commit().map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "The recording deletion could not be committed."))?;
     if let Ok(mut active_analyses) = state.analysis_cancellations.lock() {
@@ -1332,6 +1345,35 @@ fn delete_project(project_id: String, state: State<'_, AppState>) -> Result<(), 
         .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Recording state is temporarily unavailable."))?
         .is_some()
     {
+        return Err(AppError::new("RECORDING_IN_PROGRESS", "Stop and save the active recording before deleting a project."));
+    }
+    ensure_no_active_render(&state)?;
+
+    let project_dir = resolve_project_dir(&project_id)?;
+    analysis::ensure_analysis_table(&project_dir)?;
+    let connection = db_connection(&project_dir)?;
+    let active_analyses: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM analysis_runs
+         WHERE status IN ('extracting_frames','awaiting_cloud_consent','sending_to_provider','validating_output')",
+        [],
+        |row| row.get(0),
+    ).map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The project's AI analysis activity could not be checked."))?;
+    if active_analyses > 0 {
+        return Err(AppError::new("ANALYSIS_IN_PROGRESS", "Cancel or finish AI analysis before deleting this project."));
+    }
+
+    remove_project_folder(&storage_paths()?, &project_id, &project_dir)?;
+
+    let mut active = state.active_project.lock()
+        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?;
+    if active.as_ref().is_some_and(|directory| directory == &project_dir) {
+        *active = None;
+        if let Ok(mut sources) = state.capture_sources.lock() {
+            sources.clear();
+        }
+        if let Ok(mut active_analyses) = state.analysis_cancellations.lock() {
+            active_analyses.clear();
+        }
     }
     Ok(())
 }
@@ -1354,47 +1396,6 @@ fn remove_project_folder(paths: &storage::StoragePaths, project_id: &str, projec
         .map_err(|message| AppError::new("STORAGE_CATALOG_FAILED", message))
 }
 
-#[tauri::command]
-fn get_recording_status(state: State<'_, AppState>) -> Result<RecordingStatus, AppError> {
-    let mut recording = state.recording.lock().map_err(|_| {
-    let connection = db_connection(&project_dir)?;
-    let active_analyses: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM analysis_runs
-         WHERE status IN ('extracting_frames','awaiting_cloud_consent','sending_to_provider','validating_output')",
-        [],
-        |row| row.get(0),
-    ).map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The project's AI analysis activity could not be checked."))?;
-    if active_analyses > 0 {
-        return Err(AppError::new("ANALYSIS_IN_PROGRESS", "Cancel or finish AI analysis before deleting this project."));
-    }
-
-    let target = project_dir.canonicalize()
-        .map_err(|_| AppError::new("PROJECT_NOT_FOUND", "This project folder could not be found."))?;
-    if target.file_name().and_then(|name| name.to_str()) != Some(project_id.as_str())
-        || !target.join("project.sqlite").is_file()
-    {
-        return Err(AppError::new("PROJECT_PATH_INVALID", "The selected project folder is not valid."));
-    }
-    fs::remove_dir_all(&target).map_err(|_| AppError::new(
-        "PROJECT_DELETE_FAILED",
-        "The project could not be deleted. Check folder permissions and retry.",
-    ))?;
-    storage::unregister_project(&project_id)
-        .map_err(|message| AppError::new("STORAGE_CATALOG_FAILED", message))?;
-
-    let mut active = state.active_project.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?;
-    if active.as_ref().is_some_and(|directory| directory == &project_dir) {
-        *active = None;
-        if let Ok(mut sources) = state.capture_sources.lock() {
-            sources.clear();
-        }
-        if let Ok(mut active_analyses) = state.analysis_cancellations.lock() {
-            active_analyses.clear();
-        }
-    }
-    Ok(())
-}
 #[tauri::command]
 fn get_recording_status(state: State<'_, AppState>) -> Result<RecordingStatus, AppError> {
     let mut recording = state.recording.lock().map_err(|_| {
@@ -1513,13 +1514,12 @@ fn start_recording(capture_source_id: String, state: State<'_, AppState>) -> Res
         .arg(&output_file)
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::from(log));
     let mut child = command.spawn().map_err(|_| AppError::new("RECORDING_START_FAILED", "FFmpeg could not be started. Check that FFmpeg is installed correctly."))?;
-            install_dependency,
-            get_storage_location,
-            set_storage_location,
-            forget_project,
-            list_projects,
-            get_active_project,
-            create_project,
+    let stdin = child.stdin.take().ok_or_else(|| AppError::new("RECORDING_START_FAILED", "Could not initialize the recording process."))?;
+    if let Some(status) = child.try_wait().map_err(|_| AppError::new("RECORDING_START_FAILED", "Could not verify that recording started."))? {
+        return Err(AppError::new("RECORDING_START_FAILED", format!("FFmpeg stopped immediately (exit status {}). Check the recording log in this project.", status)));
+    }
+    let started_at_ms = now_ms();
+    let capture_source_name = target.name.clone();
     let capture_source_type = target.source_type.clone();
     let capture_backend = target.backend.clone();
     *current = Some(RecordingSession {
@@ -1540,21 +1540,19 @@ fn finalize_recording_session(mut session: RecordingSession) -> Result<Recording
         || fs::metadata(&session.output_file).map(|meta| meta.len()).unwrap_or(0) == 0 {
         return Err(AppError::new("RECORDING_FAILED", format!("FFmpeg could not finalize {}. The project recording log may contain more details.", session.file_name)));
     }
-            render::start_render,
-            render::get_render_status,
-            render::list_render_history,
-            render::cancel_render,
-        ])
-        .build(tauri::generate_context!())
-        .expect("error while building Screenstory");
-
-    if let Some(roots) = storage::StoragePaths::from_env().ok().and_then(|paths| {
-        storage::load_catalog(&paths).ok().map(|catalog| storage::discovery_roots(&paths, &catalog))
-    }) {
-        for root in roots.into_iter().filter(|root| root.is_dir()) {
-            let _ = app.asset_protocol_scope().allow_directory(root, true);
-        }
-    }
+    let created_at = session.started_at_ms.to_string();
+    let connection = db_connection(&session.project_dir)?;
+    connection.execute(
+        "INSERT INTO recordings (id, file_name, created_at, duration_seconds, capture_backend, capture_source_type, capture_source_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![&session.file_name, &session.file_name, created_at, duration_seconds, &session.capture_backend, &session.capture_source_type, &session.capture_source_name],
+    ).map_err(|_| AppError::new("RECORDING_METADATA_FAILED", "The video was saved, but its project record could not be updated."))?;
+    connection.execute("UPDATE project SET updated_at = ?1", params![now_ms().to_string()])
+        .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "The video was saved, but project metadata could not be updated."))?;
+    Ok(RecordingSummary {
+        id: session.file_name.clone(),
+        file_name: session.file_name,
+        created_at,
+        duration_seconds,
         capture_backend: session.capture_backend,
         capture_source_type: session.capture_source_type,
         capture_source_name: session.capture_source_name,
@@ -1579,6 +1577,7 @@ pub fn run() {
             install_dependency,
             get_storage_location,
             set_storage_location,
+            forget_project,
             list_projects,
             get_active_project,
             create_project,
@@ -1606,7 +1605,74 @@ pub fn run() {
             render::start_render,
             render::get_render_status,
             render::list_render_history,
-            render::cancel_render
+            render::cancel_render,
+            media::get_recording_media,
+            media::get_filmstrip
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Screenstory");
+
+    if let Some(roots) = storage::StoragePaths::from_env().ok().and_then(|paths| {
+        storage::load_catalog(&paths).ok().map(|catalog| storage::discovery_roots(&paths, &catalog))
+    }) {
+        for root in roots.into_iter().filter(|root| root.is_dir()) {
+            let _ = app.asset_protocol_scope().allow_directory(root, true);
+        }
+    }
+
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = handle.state::<AppState>();
+            render::prepare_for_app_exit(&state);
+            if let Ok(mut recording) = state.recording.lock() {
+                if let Some(mut session) = recording.take() {
+                    let _ = session.stdin.write_all(b"q\n");
+                    let _ = session.stdin.flush();
+                    let _ = session.child.wait();
+                }
+            };
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn project_name_validation_trims_and_rejects_invalid_names() {
+        assert_eq!(validate_project_name("  Demo  ").unwrap(), "Demo");
+        assert!(validate_project_name("   ").is_err());
+        assert!(validate_project_name("a\nb").is_err());
+        assert!(validate_project_name(&"x".repeat(81)).is_err());
+    }
+    #[test]
+    fn project_ids_cannot_escape_the_projects_root() {
+        assert!(valid_project_id("p12345-456"));
+        assert!(!valid_project_id("../outside"));
+        assert!(!valid_project_id("p/../../outside"));
+    }
+    #[test]
+    fn xrandr_display_dimensions_are_parsed() {
+        assert_eq!(
+            parse_xrandr_size(
+                "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 8192 x 8192"
+            ),
+            Some((1920, 1080))
+        );
+        assert_eq!(parse_xrandr_size("Screen 0: current 0 x 0"), None);
+        assert_eq!(parse_xrandr_size("unknown"), None);
+    }
+    #[test]
+    fn dependency_installer_uses_only_the_fixed_package_allowlist() {
+        assert_eq!(dependency_packages("ffmpeg"), Some(&["ffmpeg"][..]));
+        assert_eq!(
+            dependency_packages("caption-fonts"),
+            Some(&["fontconfig", "fonts-noto-core"][..])
+        );
+        assert_eq!(dependency_packages("ffmpeg-export"), Some(&["ffmpeg"][..]));
+        assert_eq!(dependency_packages("zoom-effects"), Some(&["ffmpeg"][..]));
+        assert_eq!(dependency_packages("caption-rendering"), Some(&["ffmpeg"][..]));
+        assert_eq!(dependency_packages("apt-get remove screenstory"), None);
         assert_eq!(dependency_packages("https://example.invalid/package"), None);
     }
 
@@ -1702,69 +1768,6 @@ pub fn run() {
         assert!(remove_project_folder(&paths, &a.id, &renamed).is_err());
         assert!(renamed.join("project.sqlite").is_file());
         fs::remove_dir_all(sandbox).unwrap();
-    }
-
-    #[test]
-    fn dependency_report_is_feature_specific() {
-        assert_eq!(
-            let _ = app.asset_protocol_scope().allow_directory(root, true);
-        }
-    }
-
-    app.run(|handle, event| {
-        if let tauri::RunEvent::Exit = event {
-            let state = handle.state::<AppState>();
-            render::prepare_for_app_exit(&state);
-            if let Ok(mut recording) = state.recording.lock() {
-                if let Some(mut session) = recording.take() {
-                    let _ = session.stdin.write_all(b"q\n");
-                    let _ = session.stdin.flush();
-                    let _ = session.child.wait();
-                }
-            };
-        }
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn project_name_validation_trims_and_rejects_invalid_names() {
-        assert_eq!(validate_project_name("  Demo  ").unwrap(), "Demo");
-        assert!(validate_project_name("   ").is_err());
-        assert!(validate_project_name("a\nb").is_err());
-        assert!(validate_project_name(&"x".repeat(81)).is_err());
-    }
-    #[test]
-    fn project_ids_cannot_escape_the_projects_root() {
-        assert!(valid_project_id("p12345-456"));
-        assert!(!valid_project_id("../outside"));
-        assert!(!valid_project_id("p/../../outside"));
-    }
-    #[test]
-    fn xrandr_display_dimensions_are_parsed() {
-        assert_eq!(
-            parse_xrandr_size(
-                "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 8192 x 8192"
-            ),
-            Some((1920, 1080))
-        );
-        assert_eq!(parse_xrandr_size("Screen 0: current 0 x 0"), None);
-        assert_eq!(parse_xrandr_size("unknown"), None);
-    }
-    #[test]
-    fn dependency_installer_uses_only_the_fixed_package_allowlist() {
-        assert_eq!(dependency_packages("ffmpeg"), Some(&["ffmpeg"][..]));
-        assert_eq!(
-            dependency_packages("caption-fonts"),
-            Some(&["fontconfig", "fonts-noto-core"][..])
-        );
-        assert_eq!(dependency_packages("ffmpeg-export"), Some(&["ffmpeg"][..]));
-        assert_eq!(dependency_packages("zoom-effects"), Some(&["ffmpeg"][..]));
-        assert_eq!(dependency_packages("caption-rendering"), Some(&["ffmpeg"][..]));
-        assert_eq!(dependency_packages("apt-get remove screenstory"), None);
-        assert_eq!(dependency_packages("https://example.invalid/package"), None);
     }
 
     #[test]

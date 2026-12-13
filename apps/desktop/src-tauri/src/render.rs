@@ -84,12 +84,12 @@ struct RenderPlan {
     subtitle_shaping: String,
 }
 
-struct VideoInfo {
-    duration_seconds: f64,
-    width: u32,
-    height: u32,
-    frame_rate: String,
-    audio_present: bool,
+pub(super) struct VideoInfo {
+    pub(super) duration_seconds: f64,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) frame_rate: String,
+    pub(super) audio_present: bool,
 }
 
 struct RenderRequest {
@@ -169,7 +169,7 @@ fn render_status_from_row(row: &Row<'_>) -> rusqlite::Result<RenderStatus> {
     })
 }
 
-fn parse_frame_rate(value: &str) -> Option<f64> {
+pub(super) fn parse_frame_rate(value: &str) -> Option<f64> {
     if let Some((numerator, denominator)) = value.split_once('/') {
         let a = numerator.parse::<f64>().ok()?;
         let b = denominator.parse::<f64>().ok()?;
@@ -179,7 +179,7 @@ fn parse_frame_rate(value: &str) -> Option<f64> {
     }
 }
 
-fn probe_video(path: &Path) -> Result<VideoInfo, AppError> {
+pub(super) fn probe_video(path: &Path) -> Result<VideoInfo, AppError> {
     let output = Command::new("ffprobe")
         .args(["-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height,avg_frame_rate", "-show_entries", "format=duration", "-of", "json"])
         .arg(path).output()

@@ -18,6 +18,7 @@ const report = { dependencies: [
   { id: "arabic-shaping", feature: "Arabic caption shaping · HarfBuzz/libass", status: "available", version: "complex", impact: "Arabic shaping is available.", packages: [], canInstall: false, remediation: null },
   { id: "wayland-capture", feature: "Wayland capture · XDG Desktop Portal and PipeWire", status: "available", version: "X11", impact: "X11 session active.", packages: [], canInstall: false, remediation: null },
 ] };
+const media = { recordingId: "recording-1", path: "/home/test/Videos/Screenstory/Projects/p12345-123/recordings/recording-1.mp4", width: 1920, height: 1080, durationMs: 12000, frameRate: 30, hasAudio: true };
 const project = { id: "p12345-123", name: "Demo project", createdAt: "1730000000000", updatedAt: "1730000000000", recordingsCount: 1 };
 const recording = { id: "recording-1", fileName: "recording-1.mp4", createdAt: "1730000000000", durationSeconds: 12, captureSourceName: "Entire desktop", hasTimeline: true };
 const captureSource = { id: "capture-test-display", name: "Entire desktop · 1920 × 1080", sourceType: "display", backend: "x11", width: 1920, height: 1080, isAvailable: true, isMinimized: false, appHint: null };
@@ -51,6 +52,8 @@ function standard(command: string) {
     case "get_active_project": return Promise.resolve(null);
     case "list_recordings": return Promise.resolve([]);
     case "get_timeline_for_recording": return Promise.resolve(null);
+    case "get_recording_media": return Promise.resolve(media);
+    case "get_filmstrip": return Promise.resolve([{ timeMs: 0, path: "/thumbs/thumb-0001.jpg" }, { timeMs: 6000, path: "/thumbs/thumb-0002.jpg" }]);
     case "create_project": return Promise.resolve(project);
     case "open_project": return Promise.resolve(project);
     case "start_recording": return Promise.resolve({ fileName: "recording-1.mp4", startedAtMs: Date.now() });
@@ -66,6 +69,28 @@ function standard(command: string) {
     });
     default: return Promise.reject(new Error("Unexpected command: " + command));
   }
+}
+
+function withTimeline(document: object, onSave?: (payload: unknown) => void) {
+  invoke.mockImplementation((command: string, payload?: unknown) => {
+    if (command === "list_projects") return Promise.resolve([project]);
+    if (command === "get_active_project") return Promise.resolve(project);
+    if (command === "list_recordings") return Promise.resolve([recording]);
+    if (command === "get_timeline_for_recording") return Promise.resolve(document);
+    if (command === "save_timeline") { onSave?.(payload); return Promise.resolve({ ...document, revision: 2 }); }
+    return standard(command);
+  });
+}
+async function openEditor() {
+  const button = await screen.findByRole("button", { name: "Open editor" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  await screen.findByRole("region", { name: "Video preview" });
+  // The source video appears once its media information has loaded.
+  await waitFor(() => expect(document.querySelector("video.preview-video")).not.toBeNull());
+}
+function selectBlock(name: string | RegExp) {
+  fireEvent.keyDown(screen.getByRole("button", { name }), { key: "Enter" });
 }
 
 describe("Screenstory desktop application", () => {
@@ -264,7 +289,7 @@ describe("Screenstory desktop application", () => {
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("list_capture_sources"));
   });
 
-  it("explains that a timeline is unavailable until analysis succeeds and a draft is converted", async () => {
+  it("explains that the editor is available after AI analysis", async () => {
     invoke.mockImplementation((command: string) => {
       if (command === "list_projects") return Promise.resolve([project]);
       if (command === "get_active_project") return Promise.resolve(project);
@@ -272,8 +297,9 @@ describe("Screenstory desktop application", () => {
       return standard(command);
     });
     render(<App />);
-    expect(await screen.findByText("No timeline yet")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Open timeline" })).toBeNull();
+    expect(await screen.findByText("Not analyzed yet")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open editor" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Analyze with AI" })).toBeTruthy();
   });
 
   it("deletes a recording only after explicit confirmation and refreshes the library", async () => {
@@ -313,51 +339,108 @@ describe("Screenstory desktop application", () => {
     confirm.mockRestore();
   });
 
-  it("opens, edits, and saves a versioned timeline revision", async () => {
-    invoke.mockImplementation((command: string) => {
-      if (command === "list_projects") return Promise.resolve([project]);
-      if (command === "get_active_project") return Promise.resolve(project);
-      if (command === "list_recordings") return Promise.resolve([recording]);
-      if (command === "get_timeline_for_recording") return Promise.resolve(timeline);
-      if (command === "save_timeline") return Promise.resolve({ ...timeline, revision: 2 });
-      return standard(command);
-    });
+  it("opens a video-first editor with the source video, timeline tracks and inspector", async () => {
+    withTimeline(timeline);
     render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: "Open timeline" }));
-    const titleInput = await screen.findByRole("textbox", { name: "Step title" });
-    fireEvent.change(titleInput, { target: { value: "Open account settings" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save revision" }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("save_timeline", {
-      timeline: { ...timeline, steps: [{ ...timeline.steps[0], title: "Open account settings" }] },
-      expectedRevision: 1,
-    }));
-    expect(await screen.findByText(/Timeline saved · revision 2/)).toBeTruthy();
+    await openEditor();
+    const video = document.querySelector("video.preview-video") as HTMLVideoElement;
+    expect(video.getAttribute("src")).toBe("asset://localhost/" + media.path);
+    expect(screen.getByRole("region", { name: "Timeline" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Step 1: Open settings" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /AI zoom pending 1\.5× at 00:01\.0/ })).toBeTruthy();
+    expect(document.querySelectorAll("img.filmstrip-frame")).toHaveLength(2);
+    expect(screen.getByText(/Select a block on the timeline/)).toBeTruthy();
+    // The step list is a separate panel, not the main workspace.
+    expect(screen.queryByRole("textbox", { name: "Step 1 title" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: /Tutorial steps/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Open settings\s*00:00\.0/ }));
+    expect(screen.getByRole("textbox", { name: "Step 1 title" })).toBeTruthy();
   });
 
-  it("accepts a zoom suggestion and saves a bilingual annotation", async () => {
-    invoke.mockImplementation((command: string) => {
-      if (command === "list_projects") return Promise.resolve([project]);
-      if (command === "get_active_project") return Promise.resolve(project);
-      if (command === "list_recordings") return Promise.resolve([recording]);
-      if (command === "get_timeline_for_recording") return Promise.resolve(timeline);
-      if (command === "save_timeline") return Promise.resolve({ ...timeline, revision: 2 });
-      return standard(command);
-    });
+  it("edits a step in the inspector and saves a new version", async () => {
+    const saved: unknown[] = [];
+    withTimeline(timeline, (payload) => saved.push(payload));
     render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: "Open timeline" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Accept zoom" }));
-    fireEvent.click(screen.getByRole("button", { name: /Add caption/ }));
-    fireEvent.change(screen.getByLabelText("Caption text"), { target: { value: "اضغط على الإعدادات" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save revision" }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("save_timeline", expect.objectContaining({
+    await openEditor();
+    selectBlock("Step 1: Open settings");
+    fireEvent.change(screen.getByRole("textbox", { name: "Step title" }), { target: { value: "Open account settings" } });
+    expect(screen.getByText("Unsaved changes")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Export MP4" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toEqual([{
+      timeline: { ...timeline, steps: [{ ...timeline.steps[0], title: "Open account settings" }] },
       expectedRevision: 1,
-      timeline: expect.objectContaining({
-        schemaVersion: 2,
-        zoomSegments: [expect.objectContaining({ approvalStatus: "accepted", transitionDurationMs: 250 })],
-        annotations: [expect.objectContaining({ text: "اضغط على الإعدادات", language: "mixed", direction: "auto", origin: "manual" })],
-      }),
-    })));
+    }]));
+    expect(await screen.findByText("All changes saved")).toBeTruthy();
   });
+
+  it("keeps the preview time, timeline selection and keyboard seeking in sync", async () => {
+    withTimeline(timeline);
+    render(<App />);
+    await openEditor();
+    const position = screen.getByLabelText("Playback position");
+    expect(position.textContent).toBe("00:00.0 / 00:12.0");
+    selectBlock(/AI zoom pending/);
+    expect(position.textContent).toBe("00:01.0 / 00:12.0");
+    const video = document.querySelector("video.preview-video") as HTMLVideoElement;
+    expect(video.currentTime).toBe(1);
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(position.textContent).toBe("00:02.0 / 00:12.0");
+    fireEvent.keyDown(window, { key: "ArrowRight", shiftKey: true });
+    expect(position.textContent).toBe("00:07.0 / 00:12.0");
+    fireEvent.keyDown(window, { key: "End" });
+    expect(position.textContent).toBe("00:12.0 / 00:12.0");
+    expect(video.currentTime).toBe(12);
+    // Typing in a field never triggers editor shortcuts.
+    fireEvent.keyDown(window, { key: "Home" });
+    selectBlock("Step 1: Open settings");
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Step title" }), { key: "ArrowRight" });
+    expect(position.textContent).toBe("00:00.0 / 00:12.0");
+  });
+
+  it("moves a zoom by dragging it on the timeline and persists the new timing", async () => {
+    const saved: Array<{ timeline: typeof timeline }> = [];
+    const manualZoom = { ...timeline.zoomSegments[0], id: "zoom-m", origin: "manual", approvalStatus: "accepted" as const, evidenceFrameIds: [] };
+    withTimeline({ ...timeline, zoomSegments: [manualZoom] }, (payload) => saved.push(payload as { timeline: typeof timeline }));
+    const rect = vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, right: 100, bottom: 20, width: 100, height: 20, x: 0, y: 0, toJSON: () => ({}) });
+    render(<App />);
+    await openEditor();
+    const block = screen.getByRole("button", { name: /^Zoom 1\.5×/ });
+    // Default scale is 40 px per second in jsdom (no layout), so 40 px = 1 s.
+    fireEvent.pointerDown(block, { clientX: 50, button: 0 });
+    fireEvent.pointerMove(block, { clientX: 90, button: 0 });
+    fireEvent.pointerUp(block, { clientX: 90, button: 0 });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0].timeline.zoomSegments[0]).toMatchObject({ startMs: 2000, endMs: 3500 });
+    rect.mockRestore();
+  });
+
+  it("applies an AI zoom suggestion, moves its focus in the preview and adds a caption at the playhead", async () => {
+    const saved: Array<{ timeline: typeof timeline }> = [];
+    withTimeline(timeline, (payload) => saved.push(payload as { timeline: typeof timeline }));
+    render(<App />);
+    await openEditor();
+    selectBlock(/AI zoom pending/);
+    fireEvent.click(screen.getByRole("button", { name: "Apply zoom" }));
+    const focusX = screen.getByRole("spinbutton", { name: "Focus X" });
+    fireEvent.change(focusX, { target: { value: "60" } });
+    fireEvent.blur(focusX);
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: /Add caption at playhead/ }));
+    fireEvent.change(screen.getByLabelText("Caption text"), { target: { value: "اضغط على الإعدادات" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    const document = saved[0].timeline;
+    expect(document.schemaVersion).toBe(2);
+    expect(document.zoomSegments[0]).toMatchObject({ approvalStatus: "accepted", transitionDurationMs: 250, x: 0.4, width: 0.4 });
+    expect(document.annotations).toEqual([expect.objectContaining({
+      text: "اضغط على الإعدادات", language: "mixed", direction: "auto", origin: "manual", startMs: 1000, endMs: 4000,
+    })]);
+  });
+
+
+
   it("switches between persistent light and dark themes", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Switch to light theme" }));
@@ -379,66 +462,62 @@ describe("Screenstory desktop application", () => {
       ...firstCaption, id: "caption-en", text: "Open settings", language: "en" as const,
       startMs: 1000, endMs: 2000, direction: "ltr" as const,
     };
-    const timelineWithCaptions = { ...timeline, annotations: [firstCaption, secondCaption] };
-
-    invoke.mockImplementation((command: string) => {
-      if (command === "list_projects") return Promise.resolve([project]);
-      if (command === "get_active_project") return Promise.resolve(project);
-      if (command === "list_recordings") return Promise.resolve([recording]);
-      if (command === "get_timeline_for_recording") return Promise.resolve(timelineWithCaptions);
-      if (command === "save_timeline") return Promise.resolve({ ...timelineWithCaptions, revision: 2 });
-      return standard(command);
-    });
-
+    const saved: Array<{ timeline: typeof timeline }> = [];
+    withTimeline({ ...timeline, annotations: [firstCaption, secondCaption] }, (payload) => saved.push(payload as { timeline: typeof timeline }));
     render(<App />);
-    const openTimelineButton = await screen.findByRole("button", { name: "Open timeline" });
-    await waitFor(() => expect(openTimelineButton).toBeEnabled());
-    fireEvent.click(openTimelineButton);
-    expect(await screen.findByLabelText("All captions font size")).toBeTruthy();
-    const saveRevisionButton = screen.getByRole("button", { name: "Save revision" });
-    // The editor appears before its asynchronous load handler clears timelineBusy.
-    await waitFor(() => expect(saveRevisionButton).toBeEnabled());
+    await openEditor();
+    selectBlock("Caption: افتح الإعدادات");
+    expect(screen.getByLabelText("Caption text color")).toBeTruthy();
+    expect(screen.getByLabelText("Caption background color")).toBeTruthy();
+    // The caption is visible in the preview at the playhead.
+    expect(document.querySelector(".preview-caption")?.textContent).toBe("افتح الإعدادات");
 
-    expect(screen.getByLabelText("Caption 1 text color")).toBeTruthy();
-    expect(screen.getByLabelText("Caption 2 background color")).toBeTruthy();
-
-    fireEvent.change(screen.getByLabelText("All captions font size"), { target: { value: "52" } });
-    fireEvent.change(screen.getByLabelText("All captions text color"), { target: { value: "#AABBCC" } });
+    const size = screen.getByLabelText("All captions size");
+    fireEvent.change(size, { target: { value: "52" } });
+    fireEvent.blur(size);
+    fireEvent.change(screen.getByLabelText("All captions text color"), { target: { value: "#aabbcc" } });
     fireEvent.change(screen.getByLabelText("All captions background color"), { target: { value: "#123456" } });
     fireEvent.change(screen.getByLabelText("All captions background opacity"), { target: { value: "55" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply to all captions" }));
-    // The unsaved-edits notice is derived from the timeline state, not the local style controls.
-    expect(await screen.findByText(/unsaved timeline edits/i)).toBeTruthy();
-    fireEvent.click(saveRevisionButton);
+    expect(screen.getByText("Unsaved changes")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("save_timeline", expect.objectContaining({
-      expectedRevision: 1,
-      timeline: expect.objectContaining({
-        annotations: expect.arrayContaining([
-          expect.objectContaining({ id: "caption-ar", fontSize: 52, foreground: "#aabbcc", background: "#1234568C", direction: "rtl" }),
-          expect.objectContaining({ id: "caption-en", fontSize: 52, foreground: "#aabbcc", background: "#1234568C", direction: "ltr" }),
-        ]),
-      }),
-    })));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0].timeline.annotations).toEqual([
+      expect.objectContaining({ id: "caption-ar", fontSize: 52, foreground: "#aabbcc", background: "#1234568C", direction: "rtl" }),
+      expect.objectContaining({ id: "caption-en", fontSize: 52, foreground: "#aabbcc", background: "#1234568C", direction: "ltr" }),
+    ]);
   });
 
-  it("exports only the saved timeline revision and displays the verified MP4 result", async () => {
-    invoke.mockImplementation((command: string) => {
-      if (command === "list_projects") return Promise.resolve([project]);
-      if (command === "get_active_project") return Promise.resolve(project);
-      if (command === "list_recordings") return Promise.resolve([recording]);
-      if (command === "get_timeline_for_recording") return Promise.resolve(timeline);
-      return standard(command);
-    });
+  it("exports only the saved timeline revision and shows the verified MP4 result", async () => {
+    withTimeline(timeline);
     render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: "Open timeline" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Export MP4" }));
+    await openEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Export MP4" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_render", {
       recordingId: timeline.recordingId,
       expectedRevision: timeline.revision,
     }));
-    expect(await screen.findByText("Your tutorial is ready")).toBeTruthy();
+    expect(await screen.findByText(/Export ready · 2\.0 MB · 1 zooms · 1 captions · with audio/)).toBeTruthy();
     expect(screen.getByText(/tutorial\.mp4/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Watch export" }));
+    expect(screen.getByRole("dialog", { name: "Exported video" }).querySelector("video")?.getAttribute("src")).toMatch(/tutorial\.mp4$/);
+  });
+
+  it("asks before leaving the editor with unsaved changes", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    withTimeline(timeline);
+    render(<App />);
+    await openEditor();
+    selectBlock("Step 1: Open settings");
+    fireEvent.change(screen.getByRole("textbox", { name: "Step title" }), { target: { value: "Changed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Back to project" }));
+    expect(confirm).toHaveBeenCalled();
+    expect(screen.getByRole("region", { name: "Video preview" })).toBeTruthy();
+    confirm.mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "Back to project" }));
+    expect(await screen.findByText("Your videos")).toBeTruthy();
+    confirm.mockRestore();
   });
 
   it("shows which build is running", async () => {
