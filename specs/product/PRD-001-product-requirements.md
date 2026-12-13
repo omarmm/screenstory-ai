@@ -81,6 +81,12 @@ Support Arabic, English, and mixed-language content. PDF export is out of scope.
 ### FR-014 Markdown export
 Markdown tutorial export is optional and secondary to MP4.
 
+### FR-015 Project storage location
+
+Users can configure a default parent directory for newly created projects. The complete project workspace—including metadata, SQLite database, original recording, analysis artifacts, timeline, assets, and exports—is stored under that directory. Users may select another mounted Linux partition to avoid consuming space on the operating-system partition.
+
+The application validates the destination before creation. If it is unavailable, read-only, or unwritable, creation is blocked with a clear error; the application must never silently fall back to the OS partition. Changing the default affects new projects only and does not move existing projects. See SPEC-004.
+
 ## 6. Non-functional requirements
 
 - Recording remains operational if AI or network services fail.
