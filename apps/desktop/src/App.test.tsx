@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "./App";
+import { open as openDirectoryDialog } from "@tauri-apps/plugin-dialog";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args), convertFileSrc: (path: string) => "asset://localhost/" + path }));
@@ -79,7 +80,8 @@ describe("Screenstory desktop application", () => {
 
   it("shows the current storage location and lets the user choose a new folder without moving existing projects", async () => {
     const current = { path: "/home/test/Videos/Screenstory/Projects", legacyPath: "/home/test/Videos/Screenstory/Projects" };
-    invoke.mockImplementation((command: string, args?: unknown) => {
+    vi.mocked(openDirectoryDialog).mockResolvedValue("/mnt/data/Screenstory");
+    invoke.mockImplementation((command: string) => {
       if (command === "get_storage_location") return Promise.resolve(current);
       if (command === "set_storage_location") return Promise.resolve({ ...current, path: "/mnt/data/Screenstory" });
       return standard(command);
@@ -88,6 +90,7 @@ describe("Screenstory desktop application", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Storage location" }));
     expect(await screen.findByText(current.path)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
+    await waitFor(() => expect(openDirectoryDialog).toHaveBeenCalled());
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("set_storage_location", { path: "/mnt/data/Screenstory" }));
     expect(await screen.findByText("/mnt/data/Screenstory")).toBeTruthy();
     expect(screen.getByText(/Existing projects stay where they are/)).toBeTruthy();
