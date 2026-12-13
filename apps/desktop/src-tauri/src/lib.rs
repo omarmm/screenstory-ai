@@ -182,9 +182,11 @@ fn get_storage_location() -> Result<StorageLocation, AppError> {
 }
 
 #[tauri::command]
-fn set_storage_location(path: String) -> Result<StorageLocation, AppError> {
+fn set_storage_location(path: String, app: AppHandle) -> Result<StorageLocation, AppError> {
     let selected = storage::validate_storage_root(&path)
         .map_err(|message| AppError::new("STORAGE_LOCATION_INVALID", message))?;
+    app.asset_protocol_scope().allow_directory(&selected, true)
+        .map_err(|_| AppError::new("STORAGE_LOCATION_SCOPE_FAILED", "Screenstory could not authorize media access in this folder."))?;
     let mut catalog = storage::load_catalog()
         .map_err(|message| AppError::new("STORAGE_SETTINGS_ERROR", message))?;
     catalog.storage_root = selected;
@@ -1535,6 +1537,12 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Screenstory");
+
+    if let Ok(roots) = storage::project_roots() {
+        for root in roots {
+            let _ = app.asset_protocol_scope().allow_directory(root, true);
+        }
+    }
 
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
