@@ -1298,7 +1298,9 @@ fn delete_project(project_id: String, state: State<'_, AppState>) -> Result<(), 
 
     let target = project_dir.canonicalize()
         .map_err(|_| AppError::new("PROJECT_NOT_FOUND", "This project folder could not be found."))?;
-    if target != project_dir.canonicalize().unwrap_or_default() || !target.join("project.sqlite").is_file() {
+    if target.file_name().and_then(|name| name.to_str()) != Some(project_id.as_str())
+        || !target.join("project.sqlite").is_file()
+    {
         return Err(AppError::new("PROJECT_PATH_INVALID", "The selected project folder is not valid."));
     }
     fs::remove_dir_all(&target).map_err(|_| AppError::new(
