@@ -8,8 +8,17 @@ type AppInfo = { name: string; version: string; runtime: string };
 type Dependency = { id: string; feature: string; status: "available" | "missing" | "unsupported" | "error"; version: string | null; impact: string; packages?: string[]; canInstall: boolean; remediation: string | null };
 type DependencyInstallEvent = { dependencyId: string; stream: string; line: string };
 type DependencyReport = { dependencies: Dependency[] };
-type Project = { id: string; name: string; createdAt: string; updatedAt: string; recordingsCount: number };
-type StorageLocation = { path: string; legacyPath: string };
+type Project = {
+  id: string; name: string; createdAt: string; updatedAt: string; recordingsCount: number;
+  /** The project's folder on disk. */
+  location?: string;
+  /** False when the folder is missing, e.g. on a disconnected drive. */
+  available?: boolean;
+};
+type ProjectFolderUsage = { path: string; projectCount: number; available: boolean };
+type StorageLocation = {
+  path: string; pathAvailable: boolean; defaultPath: string; projectFolders: ProjectFolderUsage[];
+};
 type Recording = {
   id: string; fileName: string; createdAt: string; durationSeconds: number;
   captureBackend?: string; captureSourceType?: string; captureSourceName?: string; hasTimeline: boolean;
@@ -357,7 +366,7 @@ export default function App() {
       setStorageBusy(true);
       const saved = await invoke<StorageLocation>("set_storage_location", { path: selected });
       setStorageLocation(saved);
-      setNotice("New projects will be created in the selected folder. Existing projects were not moved.");
+      setNotice("New projects will be saved in " + saved.path + ". Your existing projects stay where they are.");
     } catch (reason) { setError(friendlyError(reason)); }
     finally { setStorageBusy(false); }
   }
@@ -379,6 +388,19 @@ export default function App() {
       const opened = await invoke<Project>("open_project", { projectId: project.id });
       setActiveProject(opened); setActiveAnalysis(null); setAnalysisDraft(null); setTimeline(null); setSavedTimelineSignature(null); setRenderStatus(null); setNotice("Opened “" + opened.name + "”.");
       await refreshProjects();
+    } catch (reason) { setError(friendlyError(reason)); }
+    finally { setBusy(false); }
+  }
+  async function forgetProject(project: Project) {
+    const approved = window.confirm(
+      "Remove “" + project.name + "” from the project list?\n\nIts folder (" + (project.location ?? "unknown location") + ") is not available right now. No files are deleted. If the folder becomes available again in a known location, the project reappears."
+    );
+    if (!approved) return;
+    setBusy(true); setError(null);
+    try {
+      await invoke("forget_project", { projectId: project.id });
+      await refreshProjects();
+      setNotice("“" + project.name + "” was removed from the list. No files were deleted.");
     } catch (reason) { setError(friendlyError(reason)); }
     finally { setBusy(false); }
   }
@@ -785,10 +807,18 @@ export default function App() {
           </button>
           <div className="project-list-heading">PROJECTS <span>{projects.length}</span></div>
           {projects.length === 0 && <p className="sidebar-empty">Your projects will appear here.</p>}
-          {projects.map((project) => (
+          {projects.map((project) => project.available === false ? (
+            <div className="project-nav-row unavailable" key={project.id}>
+              <span className="project-nav" title={"Folder not available: " + (project.location ?? "")}>
+                <span className="project-dot" /><span className="project-nav-name">{project.name}</span><span className="project-count">offline</span>
+              </span>
+              <button className="icon-button" onClick={() => void forgetProject(project)} disabled={busy}
+                aria-label={"Remove " + project.name + " from the list"} title="Remove from the list (deletes no files)">−</button>
+            </div>
+          ) : (
             <div className="project-nav-row" key={project.id}>
               <button className={"project-nav " + (activeProject?.id === project.id ? "selected" : "")}
-                onClick={() => void openProject(project)} disabled={busy || capture.isRecording || renderInProgress} title={project.name}>
+                onClick={() => void openProject(project)} disabled={busy || capture.isRecording || renderInProgress} title={project.name + (project.location ? "\n" + project.location : "")}>
                 <span className="project-dot" /><span className="project-nav-name">{project.name}</span><span className="project-count">{project.recordingsCount}</span>
               </button>
               <button className="icon-button danger-icon-button" onClick={() => void deleteProject(project)}
@@ -806,20 +836,34 @@ export default function App() {
             {!activeProject && <button className="primary-button" onClick={() => setShowCreate(true)}>＋ New project</button>}
           </div>
           {showStorageSettings && storageLocation && (
-            <section className="analysis-settings" aria-label="Storage location settings">
+            <section className="analysis-settings storage-settings" aria-label="Storage location settings">
               <div className="section-heading">
-                <div><span className="eyebrow">PROJECT STORAGE</span><h2>Storage location</h2></div>
+                <div><span className="eyebrow">STORAGE</span><h2>Where projects are saved</h2></div>
                 <button className="text-button" type="button" onClick={() => setShowStorageSettings(false)}>Close</button>
               </div>
-              <p>New projects will be created in this folder. Existing projects stay where they are and remain available in your project list.</p>
               <div className="credential-form">
-                <strong>Current location for new projects</strong>
+                <strong>New projects are saved in</strong>
                 <code className="storage-path">{storageLocation.path}</code>
+                {!storageLocation.pathAvailable && <p className="inline-warning" role="alert">This folder is not available right now — the drive may be disconnected. Connect it, or choose another folder, before creating a project.</p>}
                 <button className="secondary-button" type="button" onClick={() => void chooseStorageLocation()} disabled={storageBusy || busy || capture.isRecording || renderInProgress}>
-                  {storageBusy ? "Checking folder…" : "Choose folder…"}
+                  {storageBusy ? "Checking folder…" : "Choose a different folder…"}
                 </button>
-                <small>Legacy projects in {storageLocation.legacyPath} are not moved. Screenstory keeps their original paths so you can continue opening them.</small>
+                <small>Changing this folder only affects projects you create from now on. Existing projects are never moved, copied or deleted, and they stay in your project list.</small>
               </div>
+              {storageLocation.projectFolders.length > 0 && (
+                <div className="credential-form">
+                  <strong>Your existing projects are in</strong>
+                  <ul className="storage-folder-list">
+                    {storageLocation.projectFolders.map((folder) => (
+                      <li key={folder.path}>
+                        <code className="storage-path">{folder.path}</code>
+                        <span>{folder.projectCount} {folder.projectCount === 1 ? "project" : "projects"}{folder.available ? "" : " · not connected"}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  <small>Open any of them from the project list on the left. Hover over a project to see its folder.</small>
+                </div>
+              )}
             </section>
           )}
           {error && <div className="alert error" role="alert">{error}</div>}
@@ -1156,7 +1200,7 @@ export default function App() {
         </section>
       </div>
       <footer className="statusbar"><span><i className="status-dot ready" />{appInfo ? "Native core connected" : "Connecting to native core…"}</span>
-        <span>{activeProject ? "Project · " + activeProject.recordingsCount + " recordings" : "Local-first · Your files stay on this device"}</span></footer>
+        <span>{activeProject ? (activeProject.location ? activeProject.location : "Project · " + activeProject.recordingsCount + " recordings") : "Local-first · Your files stay on this device"}</span></footer>
     </main>
   );
 }

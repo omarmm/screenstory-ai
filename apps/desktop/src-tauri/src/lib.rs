@@ -122,6 +122,10 @@ struct ProjectSummary {
     created_at: String,
     updated_at: String,
     recordings_count: u64,
+    /// The project's folder on disk.
+    location: String,
+    /// False when the folder is missing, e.g. on a disconnected drive.
+    available: bool,
 }
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -149,55 +153,92 @@ struct RecordingStarted {
     file_name: String,
     started_at_ms: u64,
 }
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
-fn projects_root() -> Result<PathBuf, AppError> {
-    storage::load_catalog()
-        .map(|catalog| catalog.storage_root)
-        .map_err(|message| AppError::new("PROJECTS_FOLDER_ERROR", message))
+fn storage_paths() -> Result<storage::StoragePaths, AppError> {
+    storage::StoragePaths::from_env().map_err(|message| AppError::new("HOME_UNAVAILABLE", message))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectFolderUsage {
+    path: String,
+    project_count: usize,
+    available: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StorageLocation {
+    /// Where new projects are created.
     path: String,
-    legacy_path: String,
+    /// Whether that folder currently exists (false when its drive is disconnected).
+    path_available: bool,
+    /// The built-in default folder.
+    default_path: String,
+    /// Every folder that currently holds known projects, with counts.
+    project_folders: Vec<ProjectFolderUsage>,
 }
 
-#[tauri::command]
-fn get_storage_location() -> Result<StorageLocation, AppError> {
-    let catalog = storage::load_catalog()
+fn storage_location_report(paths: &storage::StoragePaths) -> Result<StorageLocation, AppError> {
+    let catalog = storage::load_catalog(paths)
         .map_err(|message| AppError::new("STORAGE_SETTINGS_ERROR", message))?;
-    let legacy = storage::legacy_projects_root()
-        .map_err(|message| AppError::new("HOME_UNAVAILABLE", message))?;
+    let mut folders: std::collections::BTreeMap<PathBuf, usize> = std::collections::BTreeMap::new();
+    for directory in catalog.project_paths.values() {
+        if let Some(parent) = directory.parent() {
+            *folders.entry(parent.to_path_buf()).or_default() += 1;
+        }
+    }
     Ok(StorageLocation {
         path: catalog.storage_root.to_string_lossy().into_owned(),
-        legacy_path: legacy.to_string_lossy().into_owned(),
+        path_available: catalog.storage_root.is_dir() || catalog.storage_root == paths.default_root,
+        default_path: paths.default_root.to_string_lossy().into_owned(),
+        project_folders: folders
+            .into_iter()
+            .map(|(path, project_count)| ProjectFolderUsage {
+                available: path.is_dir(),
+                path: path.to_string_lossy().into_owned(),
+                project_count,
+            })
+            .collect(),
     })
 }
 
 #[tauri::command]
+fn get_storage_location() -> Result<StorageLocation, AppError> {
+    storage_location_report(&storage_paths()?)
+}
+
+#[tauri::command]
 fn set_storage_location(path: String, app: AppHandle) -> Result<StorageLocation, AppError> {
+    let paths = storage_paths()?;
     let selected = storage::validate_storage_root(&path)
         .map_err(|message| AppError::new("STORAGE_LOCATION_INVALID", message))?;
     app.asset_protocol_scope().allow_directory(&selected, true)
         .map_err(|_| AppError::new("STORAGE_LOCATION_SCOPE_FAILED", "Screenstory could not authorize media access in this folder."))?;
-    let mut catalog = storage::load_catalog()
-        .map_err(|message| AppError::new("STORAGE_SETTINGS_ERROR", message))?;
-    catalog.storage_root = selected;
-    storage::save_catalog(&catalog)
+    storage::set_storage_root(&paths, &selected)
         .map_err(|message| AppError::new("STORAGE_SETTINGS_SAVE_FAILED", message))?;
-    get_storage_location()
+    storage_location_report(&paths)
+}
+
+/// Remove an unavailable project from the list. Never deletes or moves files.
+#[tauri::command]
+fn forget_project(project_id: String) -> Result<(), AppError> {
+    if !valid_project_id(&project_id) {
+        return Err(AppError::new("INVALID_PROJECT_ID", "That project identifier is not valid."));
+    }
+    storage::forget_unavailable_project(&storage_paths()?, &project_id)
+        .map_err(|message| AppError::new("PROJECT_FORGET_REFUSED", message))
 }
 fn db_connection(project_dir: &Path) -> Result<Connection, AppError> {
-    let connection = Connection::open(project_dir.join("project.sqlite")).map_err(|_| {
-        AppError::new(
-            "PROJECT_DATABASE_ERROR",
+    }
+    Ok(connection)
+}
+fn project_summary(connection: &Connection, directory: &Path) -> Result<ProjectSummary, AppError> {
+    let (id, name, created_at, updated_at): (String, String, String, String) = connection
+        .query_row(
+            "SELECT id, name, created_at, updated_at FROM project LIMIT 1",
             "Could not open this project database.",
         )
     })?;
@@ -218,12 +259,14 @@ fn db_connection(project_dir: &Path) -> Result<Connection, AppError> {
     let columns = {
         let mut statement = connection.prepare("PRAGMA table_info(recordings)")
             .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "Could not inspect recording metadata."))?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(1))
-            .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "Could not inspect recording metadata."))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "Could not inspect recording metadata."))?
-    };
-    for (column, declaration) in [
+        created_at,
+        updated_at,
+        recordings_count: count.max(0) as u64,
+        location: directory.to_string_lossy().into_owned(),
+        available: true,
+    })
+}
+fn ensure_no_active_render(state: &AppState) -> Result<(), AppError> {
         ("capture_backend", "capture_backend TEXT NOT NULL DEFAULT 'x11'"),
         ("capture_source_type", "capture_source_type TEXT NOT NULL DEFAULT 'display'"),
         ("capture_source_name", "capture_source_name TEXT NOT NULL DEFAULT 'Entire desktop'"),
@@ -254,19 +297,22 @@ fn project_summary(connection: &Connection) -> Result<ProjectSummary, AppError> 
             AppError::new(
                 "PROJECT_DATABASE_ERROR",
                 "Could not read this project's recordings.",
-            )
-        })?;
-    Ok(ProjectSummary {
-        id,
-        name,
-        created_at,
-        updated_at,
-        recordings_count: count.max(0) as u64,
-    })
+            .all(|c| c == 'p' || c == '-' || c.is_ascii_digit())
 }
-fn ensure_no_active_render(state: &AppState) -> Result<(), AppError> {
-    let active = state.render_cancellations.lock().map_err(|_| {
-        AppError::new("STATE_LOCK_ERROR", "Render state is temporarily unavailable.")
+fn resolve_project_dir(id: &str) -> Result<PathBuf, AppError> {
+    resolve_project_dir_in(&storage_paths()?, id)
+}
+fn resolve_project_dir_in(paths: &storage::StoragePaths, id: &str) -> Result<PathBuf, AppError> {
+    if !valid_project_id(id) {
+        return Err(AppError::new("INVALID_PROJECT_ID", "That project identifier is not valid."));
+    }
+    let directory = storage::resolve_project(paths, id)
+        .map_err(|message| AppError::new("PROJECT_NOT_FOUND", message))?;
+    let connection = db_connection(&directory)?;
+    if project_summary(&connection, &directory)?.id != id {
+        return Err(AppError::new("PROJECT_ID_MISMATCH", "The project identifier does not match its metadata."));
+    }
+    Ok(directory)
     })?;
     if !active.is_empty() {
         return Err(AppError::new(
@@ -761,43 +807,47 @@ fn install_dependency_blocking(
         });
         Ok(updated)
     } else {
-        Err(AppError::new(
-            "DEPENDENCY_INSTALL_UNVERIFIED",
-            "The package manager finished, but the requested capability is still unavailable. Recheck the package installation and the FFmpeg build features.",
-        ))
-    }
-}
 
 #[tauri::command]
-async fn install_dependency(
-    dependency_id: String,
-    app: AppHandle,
-) -> Result<DependencyReport, AppError> {
-    tauri::async_runtime::spawn_blocking(move || install_dependency_blocking(&dependency_id, app))
-        .await
-        .map_err(|_| AppError::new(
-            "DEPENDENCY_INSTALL_FAILED",
-            "The system dependency installation task could not be completed.",
-        ))?
+fn list_projects() -> Result<Vec<ProjectSummary>, AppError> {
+    let summaries = std::cell::RefCell::new(HashMap::<PathBuf, ProjectSummary>::new());
+    let discovered = storage::discover_projects(&storage_paths()?, |directory| {
+        let summary = project_summary(&db_connection(directory).ok()?, directory).ok()?;
+        if !valid_project_id(&summary.id) { return None; }
+        let identity = storage::ProjectIdentity { id: summary.id.clone(), name: summary.name.clone() };
+        summaries.borrow_mut().insert(directory.to_path_buf(), summary);
+        Some(identity)
+    })
+    .map_err(|message| AppError::new("PROJECTS_FOLDER_ERROR", message))?;
+    let summaries = summaries.into_inner();
+    let mut projects: Vec<ProjectSummary> = discovered
+        .into_iter()
+        .map(|project| match summaries.get(&project.directory) {
+            Some(summary) if project.available => summary.clone(),
+            _ => ProjectSummary {
+                name: project.cached_name.unwrap_or_else(|| "Unavailable project".to_string()),
+                id: project.id,
+                created_at: String::new(),
+                updated_at: String::new(),
+                recordings_count: 0,
+                location: project.directory.to_string_lossy().into_owned(),
+                available: false,
+            },
+        })
+        .collect();
+    // Available projects first (most recently updated first), then unavailable ones.
+    projects.sort_by(|a, b| b.available.cmp(&a.available).then_with(|| b.updated_at.cmp(&a.updated_at)));
+    Ok(projects)
 }
-
-#[cfg(test)]
-fn parse_xrandr_size(output: &str) -> Option<(u32, u32)> {
-    let dimensions = output.split("current ").nth(1)?.split(',').next()?;
-    let mut parts = dimensions.split_whitespace();
-    let width = parts.next()?.parse().ok()?;
-    if parts.next()? != "x" {
-        return None;
-    }
-    let height = parts.next()?.parse().ok()?;
+#[tauri::command]
     if width == 0 || height == 0 {
-        return None;
+        )
+    })?;
+    match active.as_ref() {
+        Some(directory) => Ok(Some(project_summary(&db_connection(directory)?, directory)?)),
+        None => Ok(None),
     }
-    Some((width, height))
 }
-#[tauri::command]
-fn get_app_info() -> AppInfo {
-    AppInfo {
         name: "Screenstory",
         version: env!("CARGO_PKG_VERSION"),
         runtime: "Tauri",
@@ -812,19 +862,29 @@ fn check_dependencies() -> DependencyReport {
 fn list_projects() -> Result<Vec<ProjectSummary>, AppError> {
     let roots = storage::project_roots()
         .map_err(|message| AppError::new("PROJECTS_FOLDER_ERROR", message))?;
-    let mut projects_by_id = HashMap::new();
-    for root in roots {
-        fs::create_dir_all(&root).map_err(|_| AppError::new(
-            "PROJECTS_FOLDER_ERROR", "Could not access a Screenstory projects folder."
-        ))?;
-        let entries = fs::read_dir(&root).map_err(|_| AppError::new(
-            "PROJECTS_FOLDER_ERROR", "Could not read a Screenstory projects folder."
-        ))?;
-        for entry in entries.flatten() {
-            let directory = entry.path();
-            if !directory.join("project.sqlite").is_file() { continue; }
-            if let Ok(connection) = db_connection(&directory) {
-                if let Ok(summary) = project_summary(&connection) {
+    drop(recording);
+    ensure_no_active_render(&state)?;
+    let name = validate_project_name(&name)?;
+    let paths = storage_paths()?;
+    let root = storage::root_for_new_project(&paths)
+        .map_err(|message| AppError::new("STORAGE_LOCATION_UNAVAILABLE", message))?;
+    let (summary, directory) = create_project_folder(&root, &name)?;
+    if let Err(message) = storage::register_project(&paths, &summary.id, &summary.name, &directory) {
+        // Without a catalog entry the project would still be discoverable in its root,
+        // but report the failure rather than pretend everything succeeded.
+        return Err(AppError::new("STORAGE_CATALOG_FAILED", message));
+    }
+    *state.active_project.lock().map_err(|_| {
+        AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable.")
+    })? = Some(directory);
+    Ok(summary)
+}
+
+/// Create a complete project folder inside `root`. On failure nothing is left behind.
+fn create_project_folder(root: &Path, name: &str) -> Result<(ProjectSummary, PathBuf), AppError> {
+    let mut created = None;
+    let mut project_id = String::new();
+    for attempt in 0..5_u64 {
                     let _ = storage::register_project(&summary.id, &directory);
                     projects_by_id.insert(summary.id.clone(), summary);
                 }
@@ -856,26 +916,16 @@ fn create_project(name: String, state: State<'_, AppState>) -> Result<ProjectSum
             "Recording state is temporarily unavailable.",
         )
     })?;
-    if recording.is_some() {
-        return Err(AppError::new(
-            "RECORDING_IN_PROGRESS",
-            "Stop the current recording before creating another project.",
-        ));
-    }
-    drop(recording);
-    ensure_no_active_render(&state)?;
-    let name = validate_project_name(&name)?;
-    let root = projects_root()?;
-    fs::create_dir_all(&root).map_err(|_| {
-        AppError::new(
-            "PROJECTS_FOLDER_ERROR",
-            "Could not create the Screenstory projects folder.",
-        )
-    })?;
-    let mut created = None;
-    let mut project_id = String::new();
-    for attempt in 0..5_u64 {
-        project_id = format!("p{}-{}", now_ms() + attempt, std::process::id());
+                    "Could not save the new project's metadata.",
+                )
+            })?;
+        project_summary(&connection, &directory)
+    })();
+    match result {
+        Ok(summary) => Ok((summary, directory)),
+        Err(error) => {
+            let _ = fs::remove_dir_all(&directory);
+            Err(error)
         let candidate = root.join(&project_id);
         match fs::create_dir(&candidate) {
             Ok(()) => {
@@ -890,12 +940,13 @@ fn create_project(name: String, state: State<'_, AppState>) -> Result<ProjectSum
                 ))
             }
         }
-    }
-    let directory = created.ok_or_else(|| {
+fn open_project(
+    project_id: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<ProjectSummary, AppError> {
+    let recording = state.recording.lock().map_err(|_| {
         AppError::new(
-            "PROJECT_CREATE_FAILED",
-            "Could not allocate a unique project folder. Try again.",
-        )
     })?;
     let result = (|| {
         for folder in ["recordings", "analysis", "timeline", "assets", "exports"] {
@@ -905,14 +956,16 @@ fn create_project(name: String, state: State<'_, AppState>) -> Result<ProjectSum
                     "Could not initialize the project folders.",
                 )
             })?;
-        }
-        let connection = db_connection(&directory)?;
-        let timestamp = now_ms().to_string();
-        connection
-            .execute(
-                "INSERT INTO project (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-                params![project_id, name, timestamp],
-            )
+    drop(recording);
+    ensure_no_active_render(&state)?;
+    let directory = resolve_project_dir(&project_id)?;
+    // Authorize media playback for this project even if its drive was mounted after startup.
+    let _ = app.asset_protocol_scope().allow_directory(&directory, true);
+    render::recover_interrupted_renders(&directory)?;
+    let summary = project_summary(&db_connection(&directory)?, &directory)?;
+    *state.active_project.lock().map_err(|_| {
+        AppError::new(
+            "STATE_LOCK_ERROR",
             .map_err(|_| {
                 AppError::new(
                     "PROJECT_CREATE_FAILED",
@@ -1242,25 +1295,13 @@ fn delete_recording(recording_id: String, state: State<'_, AppState>) -> Result<
                     "RECORDING_DELETE_FAILED", "The render cache could not be removed.")?;
             }
         }
+        return Err(AppError::new("ANALYSIS_IN_PROGRESS", "Cancel or finish AI analysis before deleting this project."));
     }
 
-    fs::remove_file(&recording_path).map_err(|_| AppError::new(
-        "RECORDING_DELETE_FAILED",
-        "The original recording could not be deleted. Check file permissions and retry.",
-    ))?;
+    remove_project_folder(&storage_paths()?, &project_id, &project_dir)?;
 
-    let mut connection = db_connection(&project_dir)?;
-    let transaction = connection.transaction()
-        .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "The project could not acquire the delete lock."))?;
-    transaction.execute("DELETE FROM render_runs WHERE recording_id=?1", params![recording_id])
-        .map_err(|_| AppError::new("RENDER_DATABASE_ERROR", "The recording's export history could not be removed."))?;
-    transaction.execute("DELETE FROM timelines WHERE recording_id=?1", params![recording_id])
-        .map_err(|_| AppError::new("TIMELINE_DATABASE_ERROR", "The recording's timeline index could not be removed."))?;
-    transaction.execute("DELETE FROM analysis_runs WHERE recording_id=?1", params![recording_id])
-        .map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The recording's analysis history could not be removed."))?;
-    transaction.execute("DELETE FROM recordings WHERE id=?1", params![recording_id])
-        .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "The recording could not be removed from the project library."))?;
-    transaction.execute("UPDATE project SET updated_at=?1", params![now_ms().to_string()])
+    let mut active = state.active_project.lock()
+        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?;
         .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "The project timestamp could not be updated."))?;
     transaction.commit().map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "The recording deletion could not be committed."))?;
     if let Ok(mut active_analyses) = state.analysis_cancellations.lock() {
@@ -1281,12 +1322,31 @@ fn delete_project(project_id: String, state: State<'_, AppState>) -> Result<(), 
         .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Recording state is temporarily unavailable."))?
         .is_some()
     {
-        return Err(AppError::new("RECORDING_IN_PROGRESS", "Stop and save the active recording before deleting a project."));
     }
-    ensure_no_active_render(&state)?;
+    Ok(())
+}
+/// Delete exactly one verified project folder and remove it from the catalog.
+/// The folder name, the database and the database's own id must all match `project_id`.
+fn remove_project_folder(paths: &storage::StoragePaths, project_id: &str, project_dir: &Path) -> Result<(), AppError> {
+    let target = project_dir.canonicalize()
+        .map_err(|_| AppError::new("PROJECT_NOT_FOUND", "This project folder could not be found."))?;
+    if target.file_name().and_then(|name| name.to_str()) != Some(project_id)
+        || !target.join("project.sqlite").is_file()
+        || project_summary(&db_connection(&target)?, &target)?.id != project_id
+    {
+        return Err(AppError::new("PROJECT_PATH_INVALID", "The selected project folder is not valid."));
+    }
+    fs::remove_dir_all(&target).map_err(|_| AppError::new(
+        "PROJECT_DELETE_FAILED",
+        "The project could not be deleted. Check folder permissions and retry.",
+    ))?;
+    storage::unregister_project(paths, project_id)
+        .map_err(|message| AppError::new("STORAGE_CATALOG_FAILED", message))
+}
 
-    let project_dir = resolve_project_dir(&project_id)?;
-    analysis::ensure_analysis_table(&project_dir)?;
+#[tauri::command]
+fn get_recording_status(state: State<'_, AppState>) -> Result<RecordingStatus, AppError> {
+    let mut recording = state.recording.lock().map_err(|_| {
     let connection = db_connection(&project_dir)?;
     let active_analyses: i64 = connection.query_row(
         "SELECT COUNT(*) FROM analysis_runs
@@ -1443,12 +1503,13 @@ fn start_recording(capture_source_id: String, state: State<'_, AppState>) -> Res
         .arg(&output_file)
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::from(log));
     let mut child = command.spawn().map_err(|_| AppError::new("RECORDING_START_FAILED", "FFmpeg could not be started. Check that FFmpeg is installed correctly."))?;
-    let stdin = child.stdin.take().ok_or_else(|| AppError::new("RECORDING_START_FAILED", "Could not initialize the recording process."))?;
-    if let Some(status) = child.try_wait().map_err(|_| AppError::new("RECORDING_START_FAILED", "Could not verify that recording started."))? {
-        return Err(AppError::new("RECORDING_START_FAILED", format!("FFmpeg stopped immediately (exit status {}). Check the recording log in this project.", status)));
-    }
-    let started_at_ms = now_ms();
-    let capture_source_name = target.name.clone();
+            install_dependency,
+            get_storage_location,
+            set_storage_location,
+            forget_project,
+            list_projects,
+            get_active_project,
+            create_project,
     let capture_source_type = target.source_type.clone();
     let capture_backend = target.backend.clone();
     *current = Some(RecordingSession {
@@ -1469,19 +1530,21 @@ fn finalize_recording_session(mut session: RecordingSession) -> Result<Recording
         || fs::metadata(&session.output_file).map(|meta| meta.len()).unwrap_or(0) == 0 {
         return Err(AppError::new("RECORDING_FAILED", format!("FFmpeg could not finalize {}. The project recording log may contain more details.", session.file_name)));
     }
-    let created_at = session.started_at_ms.to_string();
-    let connection = db_connection(&session.project_dir)?;
-    connection.execute(
-        "INSERT INTO recordings (id, file_name, created_at, duration_seconds, capture_backend, capture_source_type, capture_source_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![&session.file_name, &session.file_name, created_at, duration_seconds, &session.capture_backend, &session.capture_source_type, &session.capture_source_name],
-    ).map_err(|_| AppError::new("RECORDING_METADATA_FAILED", "The video was saved, but its project record could not be updated."))?;
-    connection.execute("UPDATE project SET updated_at = ?1", params![now_ms().to_string()])
-        .map_err(|_| AppError::new("PROJECT_DATABASE_ERROR", "The video was saved, but project metadata could not be updated."))?;
-    Ok(RecordingSummary {
-        id: session.file_name.clone(),
-        file_name: session.file_name,
-        created_at,
-        duration_seconds,
+            render::start_render,
+            render::get_render_status,
+            render::list_render_history,
+            render::cancel_render,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Screenstory");
+
+    if let Some(roots) = storage::StoragePaths::from_env().ok().and_then(|paths| {
+        storage::load_catalog(&paths).ok().map(|catalog| storage::discovery_roots(&paths, &catalog))
+    }) {
+        for root in roots.into_iter().filter(|root| root.is_dir()) {
+            let _ = app.asset_protocol_scope().allow_directory(root, true);
+        }
+    }
         capture_backend: session.capture_backend,
         capture_source_type: session.capture_source_type,
         capture_source_name: session.capture_source_name,
@@ -1534,12 +1597,106 @@ pub fn run() {
             render::get_render_status,
             render::list_render_history,
             render::cancel_render
-        ])
-        .build(tauri::generate_context!())
-        .expect("error while building Screenstory");
+        assert_eq!(dependency_packages("https://example.invalid/package"), None);
+    }
 
-    if let Ok(roots) = storage::project_roots() {
-        for root in roots {
+    /// Real project databases, a catalog in a sandbox, and a second filesystem when available.
+    fn second_filesystem_base() -> PathBuf {
+        let shm = PathBuf::from("/dev/shm");
+        if shm.is_dir() && fs::metadata(&shm).map(|m| !m.permissions().readonly()).unwrap_or(false) {
+            shm
+        } else {
+            std::env::temp_dir()
+        }
+    }
+
+    fn discover(paths: &storage::StoragePaths) -> Vec<storage::DiscoveredProject> {
+        storage::discover_projects(paths, |directory| {
+            let summary = project_summary(&db_connection(directory).ok()?, directory).ok()?;
+            Some(storage::ProjectIdentity { id: summary.id, name: summary.name })
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn projects_created_on_different_filesystems_stay_openable_after_the_default_changes() {
+        let sandbox = storage::tests::unique_dir(&std::env::temp_dir(), "lifecycle");
+        let paths = storage::tests::test_paths(&sandbox);
+
+        // Project A in the built-in default folder (home partition).
+        let root_a = storage::root_for_new_project(&paths).unwrap();
+        let (a, dir_a) = create_project_folder(&root_a, "Home project").unwrap();
+        storage::register_project(&paths, &a.id, &a.name, &dir_a).unwrap();
+
+        // The user selects a folder on another filesystem; project B is created there.
+        let other = storage::tests::unique_dir(&second_filesystem_base(), "partition");
+        let selected = storage::validate_storage_root(other.to_str().unwrap()).unwrap();
+        storage::set_storage_root(&paths, &selected).unwrap();
+        let root_b = storage::root_for_new_project(&paths).unwrap();
+        assert_eq!(root_b, selected);
+        let (b, dir_b) = create_project_folder(&root_b, "Data drive project").unwrap();
+        storage::register_project(&paths, &b.id, &b.name, &dir_b).unwrap();
+        assert!(dir_b.starts_with(&selected));
+        for folder in ["recordings", "analysis", "timeline", "assets", "exports"] {
+            assert!(dir_b.join(folder).is_dir(), "{folder} must be inside the project folder");
+        }
+
+        // Both are discovered, open from their own folders, and A was not moved.
+        let found = discover(&paths);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|project| project.available));
+        assert_eq!(resolve_project_dir_in(&paths, &a.id).unwrap(), dir_a);
+        assert_eq!(resolve_project_dir_in(&paths, &b.id).unwrap(), dir_b);
+
+        // Deleting B removes exactly B.
+        remove_project_folder(&paths, &b.id, &dir_b).unwrap();
+        assert!(!dir_b.exists());
+        assert!(dir_a.join("project.sqlite").is_file());
+        let remaining = discover(&paths);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, a.id);
+
+        fs::remove_dir_all(other).unwrap();
+        fs::remove_dir_all(sandbox).unwrap();
+    }
+
+    #[test]
+    fn projects_created_before_the_catalog_existed_are_found_and_registered() {
+        let sandbox = storage::tests::unique_dir(&std::env::temp_dir(), "pre-catalog");
+        let paths = storage::tests::test_paths(&sandbox);
+        fs::create_dir_all(&paths.default_root).unwrap();
+        let (old, dir) = create_project_folder(&paths.default_root, "Created by 0.5.3").unwrap();
+        assert!(!paths.config_file.exists());
+
+        let found = discover(&paths);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, old.id);
+        assert_eq!(storage::load_catalog(&paths).unwrap().project_paths[&old.id], dir);
+        assert_eq!(resolve_project_dir_in(&paths, &old.id).unwrap(), dir);
+        fs::remove_dir_all(sandbox).unwrap();
+    }
+
+    #[test]
+    fn deletion_refuses_a_folder_whose_metadata_belongs_to_another_project() {
+        let sandbox = storage::tests::unique_dir(&std::env::temp_dir(), "delete-guard");
+        let paths = storage::tests::test_paths(&sandbox);
+        fs::create_dir_all(&paths.default_root).unwrap();
+        let (a, dir_a) = create_project_folder(&paths.default_root, "A").unwrap();
+        let (b, _dir_b) = create_project_folder(&paths.default_root, "B").unwrap();
+        // Ask to delete B, but point at A's folder (e.g. a corrupted catalog entry).
+        assert!(remove_project_folder(&paths, &b.id, &dir_a).is_err());
+        assert!(dir_a.join("project.sqlite").is_file());
+        // A folder renamed to another id is refused as well.
+        let renamed = paths.default_root.join(&b.id).with_extension("copy");
+        fs::rename(&dir_a, &renamed).unwrap();
+        assert!(remove_project_folder(&paths, &a.id, &renamed).is_err());
+        assert!(renamed.join("project.sqlite").is_file());
+        fs::remove_dir_all(sandbox).unwrap();
+    }
+
+    #[test]
+    fn dependency_report_is_feature_specific() {
+        assert_eq!(
             let _ = app.asset_protocol_scope().allow_directory(root, true);
         }
     }

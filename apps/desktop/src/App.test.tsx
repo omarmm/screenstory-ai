@@ -78,8 +78,11 @@ describe("Screenstory desktop application", () => {
     invoke.mockImplementation((command: string) => standard(command));
   });
 
-  it("shows the current storage location and lets the user choose a new folder without moving existing projects", async () => {
-    const current = { path: "/home/test/Videos/Screenstory/Projects", legacyPath: "/home/test/Videos/Screenstory/Projects" };
+  it("explains where new and existing projects are stored and changes only the folder for new projects", async () => {
+    const current = {
+      path: "/home/test/Videos/Screenstory/Projects", pathAvailable: true, defaultPath: "/home/test/Videos/Screenstory/Projects",
+      projectFolders: [{ path: "/home/test/Videos/Screenstory/Projects", projectCount: 2, available: true }],
+    };
     vi.mocked(openDirectoryDialog).mockResolvedValue("/mnt/data/Screenstory");
     invoke.mockImplementation((command: string) => {
       if (command === "get_storage_location") return Promise.resolve(current);
@@ -88,12 +91,46 @@ describe("Screenstory desktop application", () => {
     });
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Storage location" }));
-    expect(await screen.findByText(current.path)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
+    expect(await screen.findByText("New projects are saved in")).toBeTruthy();
+    expect(screen.getByText("Your existing projects are in")).toBeTruthy();
+    expect(screen.getByText("2 projects")).toBeTruthy();
+    expect(screen.getByText(/Existing projects are never moved, copied or deleted/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Choose a different folder…" }));
     await waitFor(() => expect(openDirectoryDialog).toHaveBeenCalled());
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("set_storage_location", { path: "/mnt/data/Screenstory" }));
     expect(await screen.findByText("/mnt/data/Screenstory")).toBeTruthy();
-    expect(screen.getByText(/Existing projects stay where they are/)).toBeTruthy();
+    expect(screen.getByText(/Your existing projects stay where they are/)).toBeTruthy();
+    // Existing projects are still listed from their old folder.
+    expect(screen.getByText("/home/test/Videos/Screenstory/Projects")).toBeTruthy();
+  });
+
+  it("warns when the folder for new projects is not connected", async () => {
+    invoke.mockImplementation((command: string) => command === "get_storage_location"
+      ? Promise.resolve({ path: "/mnt/data/Screenstory", pathAvailable: false, defaultPath: "/home/test/Videos/Screenstory/Projects", projectFolders: [] })
+      : standard(command));
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Storage location" }));
+    expect(await screen.findByText(/drive may be disconnected/)).toBeTruthy();
+  });
+
+  it("keeps projects on a disconnected drive in the list and removes them only from the list on request", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const offline = { ...project, id: "p999-1", name: "Drive project", available: false, location: "/mnt/data/Screenstory/p999-1", recordingsCount: 0 };
+    let forgotten = false;
+    invoke.mockImplementation((command: string) => {
+      if (command === "list_projects") return Promise.resolve(forgotten ? [] : [offline]);
+      if (command === "forget_project") { forgotten = true; return Promise.resolve(undefined); }
+      return standard(command);
+    });
+    render(<App />);
+    expect(await screen.findByText("Drive project")).toBeTruthy();
+    expect(screen.getByText("offline")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Delete project Drive project" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove Drive project from the list" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("forget_project", { projectId: "p999-1" }));
+    expect(confirm.mock.calls[0][0]).toMatch(/No files are deleted/);
+    expect(await screen.findByText(/No files were deleted/)).toBeTruthy();
+    confirm.mockRestore();
   });
 
   it("installs a missing runtime dependency only when the user invokes recording", async () => {
