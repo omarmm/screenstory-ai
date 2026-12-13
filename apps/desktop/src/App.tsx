@@ -130,6 +130,7 @@ export default function App() {
   const [analysisBusy, setAnalysisBusy] = useState(false);
   const [credentialStoreAvailable, setCredentialStoreAvailable] = useState(true);
   const [timeline, setTimeline] = useState<TimelineDocument | null>(null);
+  const [activeTimelineStepIndex, setActiveTimelineStepIndex] = useState(0);
   const [timelineBusy, setTimelineBusy] = useState(false);
   const [savedTimelineSignature, setSavedTimelineSignature] = useState<string | null>(null);
   const [renderStatus, setRenderStatus] = useState<RenderStatus | null>(null);
@@ -149,6 +150,7 @@ export default function App() {
   const availableCaptureSources = captureSources.filter((source) => source.isAvailable);
   const elapsedSeconds = useMemo(() => capture.startedAtMs === null ? 0 : Math.floor((clock - capture.startedAtMs) / 1000), [capture.startedAtMs, clock]);
   const timelineDirty = !!timeline && savedTimelineSignature !== JSON.stringify(timeline);
+  const currentTimelineStepIndex = timeline ? Math.min(activeTimelineStepIndex, Math.max(0, timeline.steps.length - 1)) : 0;
   const renderInProgress = !!renderStatus && !["completed", "failed", "cancelled", "interrupted"].includes(renderStatus.status);
 
   async function installDependency(dependency: Dependency): Promise<boolean> {
@@ -551,6 +553,7 @@ export default function App() {
         setError("A timeline must contain at least one step.");
         return current;
       }
+      setActiveTimelineStepIndex((selected) => Math.max(0, Math.min(selected > index ? selected - 1 : selected, current.steps.length - 2)));
       return { ...current, steps: current.steps.filter((_, stepIndex) => stepIndex !== index) };
     });
   }
@@ -916,22 +919,31 @@ export default function App() {
                     <button className="primary-button" onClick={() => void saveTimeline()} disabled={timelineBusy}>{timelineBusy ? "Saving…" : "Save revision"}</button>
                     <button className="primary-button export-button" onClick={() => void startExport()} disabled={timelineBusy || renderBusy || timelineDirty || capture.isRecording || (!!renderStatus && !["completed", "failed", "cancelled", "interrupted", "missing"].includes(renderStatus.status))}>{renderBusy ? "Preparing…" : "Export MP4"}</button>
                   </div>
+                  <div className="step-progress-heading">
+                    <div><span className="eyebrow">TUTORIAL WALKTHROUGH</span><strong>Step {currentTimelineStepIndex + 1} of {timeline.steps.length}</strong></div>
+                    <div className="step-progress-track"><span style={{ width: (((currentTimelineStepIndex + 1) / timeline.steps.length) * 100) + "%" }} /></div>
+                  </div>
                   <div className="timeline-step-list">
-                    {timeline.steps.map((step, index) => (
-                      <article className="timeline-step-card" key={step.id}>
-                        <div className="timeline-step-top"><span className="draft-index">{String(index + 1).padStart(2, "0")}</span><span className={"timeline-origin " + step.origin}>{step.origin === "ai" ? "AI SUGGESTED" : "MANUAL"}</span><button className="text-button danger-text" onClick={() => removeTimelineStep(index)} disabled={timelineBusy || timeline.steps.length <= 1}>Remove</button></div>
+                    {timeline.steps.slice(currentTimelineStepIndex, currentTimelineStepIndex + 1).map((step) => (
+                      <article className="timeline-step-card focused-step-card" key={step.id}>
+                        <div className="timeline-step-top"><span className="draft-index">{String(currentTimelineStepIndex + 1).padStart(2, "0")}</span><span className={"timeline-origin " + step.origin}>{step.origin === "ai" ? "AI SUGGESTED" : "MANUAL"}</span><button className="text-button danger-text" onClick={() => removeTimelineStep(currentTimelineStepIndex)} disabled={timelineBusy || timeline.steps.length <= 1}>Remove step</button></div>
                         <label className="field-label" htmlFor={"timeline-title-" + step.id}>Step title</label>
-                        <input id={"timeline-title-" + step.id} className="timeline-text-input" value={step.title} maxLength={160} onChange={(event) => updateTimelineStep(index, { title: event.target.value })} />
-                        <label className="field-label" htmlFor={"timeline-description-" + step.id}>Description</label>
-                        <textarea id={"timeline-description-" + step.id} className="timeline-textarea" value={step.description} maxLength={1200} onChange={(event) => updateTimelineStep(index, { description: event.target.value })} />
+                        <input id={"timeline-title-" + step.id} className="timeline-text-input" value={step.title} maxLength={160} onChange={(event) => updateTimelineStep(currentTimelineStepIndex, { title: event.target.value })} />
+                        <label className="field-label" htmlFor={"timeline-description-" + step.id}>What should the viewer do?</label>
+                        <textarea id={"timeline-description-" + step.id} className="timeline-textarea focused-step-description" value={step.description} maxLength={1200} onChange={(event) => updateTimelineStep(currentTimelineStepIndex, { description: event.target.value })} />
                         <div className="timeline-time-grid">
-                          <label>Start (ms)<input type="number" min={0} max={timeline.sourceDurationMs} step={100} value={step.startMs} onChange={(event) => updateTimelineStep(index, { startMs: Number(event.target.value) })} /></label>
-                          <label>End (ms)<input type="number" min={0} max={timeline.sourceDurationMs} step={100} value={step.endMs} onChange={(event) => updateTimelineStep(index, { endMs: Number(event.target.value) })} /></label>
+                          <label>Start (ms)<input type="number" min={0} max={timeline.sourceDurationMs} step={100} value={step.startMs} onChange={(event) => updateTimelineStep(currentTimelineStepIndex, { startMs: Number(event.target.value) })} /></label>
+                          <label>End (ms)<input type="number" min={0} max={timeline.sourceDurationMs} step={100} value={step.endMs} onChange={(event) => updateTimelineStep(currentTimelineStepIndex, { endMs: Number(event.target.value) })} /></label>
                           <span>{formatDuration(step.startMs / 1000)} – {formatDuration(step.endMs / 1000)}</span>
                         </div>
                         <div className="timeline-evidence">{step.origin === "ai" ? (step.evidenceFrameIds.length + " evidence frames · confidence " + (step.confidence ?? 0).toFixed(2)) : "User-authored step · no AI evidence"}</div>
                       </article>
                     ))}
+                  </div>
+                  <div className="step-navigation">
+                    <button className="secondary-button" onClick={() => setActiveTimelineStepIndex((index) => Math.max(0, index - 1))} disabled={currentTimelineStepIndex === 0}>← Previous step</button>
+                    <span>{currentTimelineStepIndex + 1} / {timeline.steps.length}</span>
+                    <button className="primary-button" onClick={() => setActiveTimelineStepIndex((index) => Math.min(timeline.steps.length - 1, index + 1))} disabled={currentTimelineStepIndex >= timeline.steps.length - 1}>Next step →</button>
                   </div>
                   <div className="timeline-footer"><button className="secondary-button" onClick={addTimelineStep} disabled={timelineBusy || timeline.steps.length >= 60}>＋ Add manual step</button><span>Changes are local until you save a new revision.</span></div>
                   <section className="timeline-tools-section">
