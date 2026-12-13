@@ -490,6 +490,7 @@ export default function App() {
     try {
       const created = await invoke<TimelineDocument>("create_timeline_from_draft", { runId: activeAnalysis.runId });
       setTimeline(created);
+      setActiveTimelineStepIndex(0);
       setSavedTimelineSignature(JSON.stringify(created));
       setRecordings((current) => current.map((recording) => recording.id === created.recordingId ? { ...recording, hasTimeline: true } : recording));
       setRenderStatus(null);
@@ -513,6 +514,7 @@ export default function App() {
         setNotice("The timeline index does not contain a saved timeline for this recording. Re-run analysis and create a new editable timeline.");
       } else {
         setTimeline(opened);
+        setActiveTimelineStepIndex(0);
         setSavedTimelineSignature(JSON.stringify(opened));
         const history = await invoke<RenderStatus[]>("list_render_history", { recordingId: opened.recordingId }).catch(() => []);
         setRenderStatus(history[0] ?? null);
