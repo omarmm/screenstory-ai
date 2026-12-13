@@ -56,7 +56,13 @@ pub fn save_catalog(catalog: &StorageCatalog) -> Result<(), String> {
         .map_err(|_| "The storage settings could not be committed.".to_string())
 }
 
-pub fn unregister_project(id: &str) -> Result<(), String> {\n    let mut catalog = load_catalog()?;\n    catalog.project_paths.remove(id);\n    save_catalog(&catalog)\n}\n\npub fn register_project(id: &str, directory: &Path) -> Result<(), String> {
+pub fn unregister_project(id: &str) -> Result<(), String> {
+    let mut catalog = load_catalog()?;
+    catalog.project_paths.remove(id);
+    save_catalog(&catalog)
+}
+
+pub fn register_project(id: &str, directory: &Path) -> Result<(), String> {
     let mut catalog = load_catalog()?;
     catalog.project_paths.insert(id.to_string(), directory.to_path_buf());
     save_catalog(&catalog)
