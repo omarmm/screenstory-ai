@@ -5,6 +5,7 @@ import App from "./App";
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args), convertFileSrc: (path: string) => "asset://localhost/" + path }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => undefined) }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn().mockResolvedValue("/mnt/data/Screenstory") }));
 
 const appInfo = { name: "Screenstory", version: "0.2.0", runtime: "Tauri" };
 const report = { dependencies: [
@@ -74,6 +75,22 @@ describe("Screenstory desktop application", () => {
     vi.restoreAllMocks();
     invoke.mockReset();
     invoke.mockImplementation((command: string) => standard(command));
+  });
+
+  it("shows the current storage location and lets the user choose a new folder without moving existing projects", async () => {
+    const current = { path: "/home/test/Videos/Screenstory/Projects", legacyPath: "/home/test/Videos/Screenstory/Projects" };
+    invoke.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_storage_location") return Promise.resolve(current);
+      if (command === "set_storage_location") return Promise.resolve({ ...current, path: "/mnt/data/Screenstory" });
+      return standard(command);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Storage location" }));
+    expect(await screen.findByText(current.path)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("set_storage_location", { path: "/mnt/data/Screenstory" }));
+    expect(await screen.findByText("/mnt/data/Screenstory")).toBeTruthy();
+    expect(screen.getByText(/Existing projects stay where they are/)).toBeTruthy();
   });
 
   it("installs a missing runtime dependency only when the user invokes recording", async () => {
