@@ -1019,3 +1019,23 @@ html[data-theme="dark"] option:hover {
   .step-navigation { grid-template-columns: 1fr 1fr; }
   .step-navigation > span { display: none; }
 }
+
+/* The tutorial editor is a focused workspace, not another dashboard column. */
+.timeline-editor-card {
+  position: fixed;
+  z-index: 30;
+  inset: 68px 0 39px 245px;
+  overflow-y: auto;
+  margin: 0;
+  border-radius: 0;
+  padding: clamp(18px, 3vw, 36px);
+  background: #10131b;
+  box-shadow: -18px 0 50px rgba(0,0,0,.28);
+}
+.focused-step-card { min-height: clamp(360px, 54vh, 680px); }
+@media (max-width: 760px) {
+  .timeline-editor-card { left: 195px; }
+}
+@media (max-width: 560px) {
+  .timeline-editor-card { inset: 68px 0 39px 0; padding: 16px; }
+}
