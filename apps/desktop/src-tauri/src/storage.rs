@@ -104,3 +104,22 @@ pub fn validate_storage_root(raw: &str) -> Result<PathBuf, String> {
         .map_err(|_| "The folder passed the write check, but the temporary check file could not be removed.".to_string())?;
     Ok(canonical)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_location_must_be_absolute_and_writable() {
+        assert!(validate_storage_root("relative/folder").is_err());
+        let root = std::env::temp_dir().join(format!(
+            "screenstory-storage-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let selected = validate_storage_root(root.to_str().unwrap()).unwrap();
+        assert_eq!(selected, root.canonicalize().unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
