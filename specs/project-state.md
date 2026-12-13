@@ -94,3 +94,19 @@ The existing Python/Tkinter recorder remains the only demonstrated capture proto
 ## Decision policy
 
 No implementation may exceed the approved scope of its parent specification. Each task requires a handoff, acceptance criteria, tests, and recorded verification evidence before closure.
+
+## Approved project storage location decision (2026-12-12)
+
+ADR-013 and SPEC-004 establish a user-selected default parent directory for **complete project workspaces** on Linux. The goal is to let users store recordings and all related project data on another mounted partition rather than filling the OS partition.
+
+- New projects use the configured default parent directory.
+- The complete project folder stays self-contained: metadata, SQLite, original recording, analysis, timeline, assets, and exports.
+- The selected location is validated before creation.
+- An unavailable, read-only, or unwritable destination blocks the operation; no silent fallback to the OS partition is allowed.
+- Changing the default affects new projects only. Existing projects are not moved.
+- Windows/macOS remain deferred; platform-specific path handling must remain behind native services.
+
+**New specification:** `specs/recording/SPEC-004-project-storage-location.md`  
+**New decision:** `specs/adr/ADR-013-project-storage-location.md`
+
+**Implementation status:** Specification approved; implementation tasks and verification are not yet started.
