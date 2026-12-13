@@ -916,6 +916,11 @@ export default function App() {
                 <section className="timeline-editor-card">
                   <div className="section-heading"><div><span className="eyebrow">VERSIONED TIMELINE</span><h2>Edit tutorial steps</h2><p>{timeline.sourceFileName} · {timeline.steps.length} steps · revision {timeline.revision}</p></div><span className="analysis-status-pill completed">LOCAL DRAFT</span></div>
                   <div className="timeline-toolbar">
+                    <button className="secondary-button" onClick={() => {
+                      if (timelineDirty && !window.confirm("Discard unsaved timeline edits and return to the project?")) return;
+                      setTimeline(null);
+                      setSavedTimelineSignature(null);
+                    }}>← Back to project</button>
                     <button className="secondary-button" onClick={() => void reloadTimeline()} disabled={timelineBusy}>Reload latest</button>
                     <button className="secondary-button" onClick={sortTimelineSteps} disabled={timelineBusy}>Sort by start time</button>
                     <button className="primary-button" onClick={() => void saveTimeline()} disabled={timelineBusy}>{timelineBusy ? "Saving…" : "Save revision"}</button>
