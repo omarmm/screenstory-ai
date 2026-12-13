@@ -27,20 +27,14 @@ Included: pnpm-managed React + TypeScript frontend, Vite, Vitest + React Testing
 - [ ] Rust formatting, clippy, and tests pass.
 - [ ] Tauri app launches on the supported Linux baseline.
 - [ ] Debian bundle declares mandatory WebKitGTK 4.1 and GTK runtime dependencies.
-- [ ] No broad native capability or unsupported product functionality is exposed.
+- [x] No broad native capability or unsupported product functionality is exposed.
 
 ## Current implementation
 
-Initial source scaffold is committed. Lockfiles and executable verification remain pending because this GitHub-only editing session cannot run pnpm or Cargo to generate authentic lockfiles or claim local build results.
+The source scaffold is committed. The Linux build workflow is now manual-only and performs the following in one run: installs the documented build prerequisites, generates authentic pnpm and Cargo lockfiles, runs frontend and Rust checks, builds the Debian package, verifies its mandatory runtime dependencies, commits the lockfiles to the selected branch only after all checks pass, and uploads the .deb artifact.
 
-## Next verification steps
+No build or test result is claimed until that manual workflow run succeeds. This editing environment has Node.js but no pnpm, Rust/Cargo toolchain, or package-registry network access, so it cannot independently generate the lockfiles or execute the native build.
 
-1. pnpm install
-2. pnpm exec tsc -b --pretty false
-3. pnpm test -- --run
-4. pnpm build
-5. From src-tauri: cargo generate-lockfile, cargo fmt --all -- --check, and cargo test --locked.
-6. cargo clippy --locked --all-targets --all-features -- -D warnings
-7. From repository root: pnpm exec tauri build --bundles deb.
+## Verification
 
-Commit both generated lockfiles after inspecting the diff. Then run the manual Linux build workflow and record artifact/package dependency evidence before closing M1-T2.
+Run the workflow manually from GitHub Actions on branch feat/project-storage-location. A successful run is required before this task can be marked Verified/Closed. Then install and launch the produced .deb on the supported Linux Mint baseline and record the local launch evidence.

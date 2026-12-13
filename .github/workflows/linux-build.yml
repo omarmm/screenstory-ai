@@ -4,62 +4,69 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   linux:
-    name: Ubuntu 22.04 Tauri build
+    name: Build, verify, and lock dependencies
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
       - name: Install Tauri v2 Linux build prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y build-essential curl file libayatana-appindicator3-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev patchelf pkg-config xdg-utils
       - name: Verify WebKitGTK 4.1
         run: pkg-config --modversion webkit2gtk-4.1
-      - name: Detect complete scaffold
-        id: scaffold
-        run: |
-          if [ -f package.json ] && [ -f src-tauri/Cargo.toml ] && [ -f pnpm-lock.yaml ] && [ -f src-tauri/Cargo.lock ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; fi
-      - name: Report pending lockfiles
-        if: steps.scaffold.outputs.present == 'false'
-        run: echo "Environment baseline checked; full build awaits committed frontend and Rust lockfiles."
       - uses: actions/setup-node@v4
-        if: steps.scaffold.outputs.present == 'true'
         with:
           node-version: 22
       - uses: pnpm/action-setup@v4
-        if: steps.scaffold.outputs.present == 'true'
         with:
           version: 9.15.4
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.scaffold.outputs.present == 'true'
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-        if: steps.scaffold.outputs.present == 'true'
-      - name: Install frontend dependencies
-        if: steps.scaffold.outputs.present == 'true'
-        run: pnpm install --frozen-lockfile
-      - name: Frontend checks
-        if: steps.scaffold.outputs.present == 'true'
-        run: pnpm exec tsc -b --pretty false && pnpm test -- --run && pnpm build
-      - name: Rust checks
-        if: steps.scaffold.outputs.present == 'true'
+      - name: Generate frontend lockfile and install dependencies
+        run: pnpm install --no-frozen-lockfile
+      - name: Generate Rust lockfile
         working-directory: src-tauri
-        run: cargo fmt --all -- --check && cargo clippy --locked --all-targets --all-features -- -D warnings && cargo test --locked --all-features
+        run: cargo generate-lockfile
+      - name: Frontend checks
+        run: |
+          pnpm exec tsc -b --pretty false
+          pnpm test -- --run
+          pnpm build
+      - name: Rust checks
+        working-directory: src-tauri
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked --all-features
       - name: Build Debian bundle
-        if: steps.scaffold.outputs.present == 'true'
         run: pnpm exec tauri build --bundles deb
       - name: Verify Debian runtime dependencies
-        if: steps.scaffold.outputs.present == 'true'
         run: |
           set -euo pipefail
           find src-tauri/target -type f -name '*.deb' -print -quit | grep -q .
-          while IFS= read -r package; do dpkg-deb -f "$package" Depends | grep -q 'libwebkit2gtk-4.1-0'; dpkg-deb -f "$package" Depends | grep -q 'libgtk-3-0'; done < <(find src-tauri/target -type f -name '*.deb' -print)
+          while IFS= read -r package; do
+            dpkg-deb -f "$package" Depends | grep -q 'libwebkit2gtk-4.1-0'
+            dpkg-deb -f "$package" Depends | grep -q 'libgtk-3-0'
+          done < <(find src-tauri/target -type f -name '*.deb' -print)
+      - name: Commit generated lockfiles
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pnpm-lock.yaml src-tauri/Cargo.lock
+          if ! git diff --cached --quiet; then
+            git commit -m "build: add verified frontend and Rust lockfiles"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
       - uses: actions/upload-artifact@v4
-        if: steps.scaffold.outputs.present == 'true'
         with:
           name: screenstory-linux-deb
           path: src-tauri/target/**/*.deb
