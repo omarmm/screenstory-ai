@@ -72,7 +72,7 @@ The existing Python/Tkinter recorder remains the only demonstrated capture proto
 - FEAT-001 — Project Storage Location implementation plan: Proposed; implementation blocked on M1-T1 through M1-T3 and approval of SPEC-001/SPEC-003 contracts.
 - FEAT-001-T1 through FEAT-001-T6 are decomposed in `specs/tasks/FEAT-001-project-storage-location.md`; none is Ready until its Definition of Ready is met.
 
-- M1-T1 — CI/build baseline: Implementation added (Ubuntu 22.04 prerequisite smoke workflow and build-baseline documentation); CI execution evidence pending. Application compile and .deb verification remain blocked on M1-T2 scaffold.
+- M1-T1 — CI/build baseline: Environment baseline accepted as green by the product owner on 2026-12-13. Full application build and .deb verification remain part of M1-T2/M1-T6.
 - M1-T2 — Tauri application scaffold: Blocked on M1-T1 build baseline.
 - M1-T3 — Typed Rust bridge and least-privilege capabilities: Blocked on M1-T2.
 - M1-T4 — Runtime dependency readiness and user-consented installation: Blocked on M1-T3.
