@@ -1,0 +1,98 @@
+name: Linux build baseline
+
+on:
+  push:
+    branches: [feat/project-storage-location]
+  pull_request:
+    branches: [feat/project-storage-location]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  environment:
+    name: Ubuntu 22.04 build environment
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Tauri v2 Linux build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential curl file libayatana-appindicator3-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev patchelf pkg-config xdg-utils
+      - name: Verify WebKitGTK 4.1
+        run: pkg-config --modversion webkit2gtk-4.1
+      - name: Detect application scaffold
+        id: scaffold
+        run: |
+          if [ -f package.json ] && [ -f src-tauri/Cargo.toml ] && [ -f pnpm-lock.yaml ]; then
+            echo 'present=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'present=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Report scaffold prerequisite
+        if: steps.scaffold.outputs.present == 'false'
+        run: echo 'M1-T1 environment baseline verified. Application compilation and Debian bundling await M1-T2 scaffold.'
+
+  application:
+    name: Build and test Tauri application
+    needs: environment
+    if: ${{ hashFiles('package.json', 'pnpm-lock.yaml', 'src-tauri/Cargo.toml') != '' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Tauri v2 Linux build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential curl file libayatana-appindicator3-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev patchelf pkg-config xdg-utils
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+          run_install: false
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            src-tauri -> src-tauri/target
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Frontend checks
+        run: |
+          pnpm exec tsc --noEmit
+          pnpm test -- --run
+          pnpm build
+      - name: Rust checks
+        working-directory: src-tauri
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked --all-features
+      - name: Build Debian bundle
+        run: pnpm exec tauri build --bundles deb
+      - name: Verify Debian runtime dependencies
+        run: |
+          set -euo pipefail
+          find src-tauri/target -type f -name '*.deb' -print -quit | grep -q .
+          while IFS= read -r package; do
+            dpkg-deb -f "$package" Depends | grep -q 'libwebkit2gtk-4.1-0'
+            dpkg-deb -f "$package" Depends | grep -q 'libgtk-3-0'
+          done < <(find src-tauri/target -type f -name '*.deb' -print)
+      - name: Upload Debian package
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenstory-linux-deb
+          path: src-tauri/target/**/*.deb
+          if-no-files-found: error
