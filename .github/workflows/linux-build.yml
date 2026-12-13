@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 jobs:
-  environment:
-    name: Ubuntu 22.04 build environment
+  linux:
+    name: Ubuntu 22.04 Tauri build
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -34,55 +34,50 @@ jobs:
       - name: Report scaffold prerequisite
         if: steps.scaffold.outputs.present == 'false'
         run: echo 'M1-T1 environment baseline verified. Application compilation and Debian bundling await M1-T2 scaffold.'
-
-  application:
-    name: Build and test Tauri application
-    needs: environment
-    if: ${{ hashFiles('package.json') != '' && hashFiles('pnpm-lock.yaml') != '' && hashFiles('src-tauri/Cargo.toml') != '' }}
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Install Tauri v2 Linux build prerequisites
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential curl file libayatana-appindicator3-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev patchelf pkg-config xdg-utils
       - name: Setup Node.js
+        if: steps.scaffold.outputs.present == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
       - name: Setup pnpm
+        if: steps.scaffold.outputs.present == 'true'
         uses: pnpm/action-setup@v4
         with:
           version: 9.15.4
           run_install: false
       - name: Setup Rust
+        if: steps.scaffold.outputs.present == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: Cache Rust build
+        if: steps.scaffold.outputs.present == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> target
             src-tauri -> src-tauri/target
       - name: Install frontend dependencies
+        if: steps.scaffold.outputs.present == 'true'
         run: pnpm install --frozen-lockfile
       - name: Frontend checks
+        if: steps.scaffold.outputs.present == 'true'
         run: |
           pnpm exec tsc --noEmit
           pnpm test -- --run
           pnpm build
       - name: Rust checks
+        if: steps.scaffold.outputs.present == 'true'
         working-directory: src-tauri
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked --all-features
       - name: Build Debian bundle
+        if: steps.scaffold.outputs.present == 'true'
         run: pnpm exec tauri build --bundles deb
       - name: Verify Debian runtime dependencies
+        if: steps.scaffold.outputs.present == 'true'
         run: |
           set -euo pipefail
           find src-tauri/target -type f -name '*.deb' -print -quit | grep -q .
@@ -91,6 +86,7 @@ jobs:
             dpkg-deb -f "$package" Depends | grep -q 'libgtk-3-0'
           done < <(find src-tauri/target -type f -name '*.deb' -print)
       - name: Upload Debian package
+        if: steps.scaffold.outputs.present == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: screenstory-linux-deb
