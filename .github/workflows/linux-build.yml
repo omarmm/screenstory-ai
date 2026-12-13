@@ -1,6 +1,18 @@
 name: Linux build baseline
 
 on:
+  push:
+    branches:
+      - feat/project-storage-location
+    paths:
+      - ".github/workflows/linux-build.yml"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "index.html"
+      - "tsconfig*.json"
+      - "vite.config.ts"
+      - "src/**"
+      - "src-tauri/**"
   workflow_dispatch:
 
 permissions:
@@ -8,7 +20,7 @@ permissions:
 
 jobs:
   linux:
-    name: Build, verify, and lock dependencies
+    name: Build and package Screenstory for Linux
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -66,8 +78,12 @@ jobs:
             git commit -m "build: add verified frontend and Rust lockfiles"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
-      - uses: actions/upload-artifact@v4
+      - name: Upload Debian package and generated lockfiles
+        uses: actions/upload-artifact@v4
         with:
-          name: screenstory-linux-deb
-          path: src-tauri/target/**/*.deb
+          name: screenstory-linux-preview
+          path: |
+            src-tauri/target/**/*.deb
+            pnpm-lock.yaml
+            src-tauri/Cargo.lock
           if-no-files-found: error
