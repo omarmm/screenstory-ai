@@ -160,3 +160,15 @@ Exact file formats and transaction/recovery semantics are specified in component
 - FFmpeg build features and redistribution licensing need review.
 - Gemini model capabilities, pricing, and quotas must be checked at implementation time.
 - The low-memory target machine's build/runtime performance must be measured before finalizing development assumptions.
+
+## 12. Project workspace location
+
+The project workspace is a complete, self-contained directory and may be created under a user-selected parent directory on any supported mounted Linux filesystem. The default parent directory is an application preference; each project is opened from its actual workspace path.
+
+The project root contains the SQLite database, project metadata, original recording, analysis artifacts, timeline, assets, and exports. Large media remains on the filesystem, not in SQLite. Project-internal references should be relative to the project root wherever practical.
+
+Rust owns folder selection integration, path canonicalization and validation, mount/write checks, project directory creation, and all project filesystem operations. The React UI receives only narrowly scoped operations; it must not gain arbitrary filesystem or shell access.
+
+Project creation must fail with a typed, actionable error if the selected destination is unavailable, read-only, or unwritable. The application must never silently fall back to the OS partition or another directory. Changing the default parent directory affects new projects only and does not relocate existing workspaces.
+
+See SPEC-004 and ADR-013 for requirements, failure behavior, and acceptance criteria. Windows/macOS support remains deferred; platform-specific path and mount behavior must be isolated behind native services.
