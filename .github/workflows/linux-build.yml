@@ -38,7 +38,7 @@ jobs:
   application:
     name: Build and test Tauri application
     needs: environment
-    if: ${{ hashFiles('package.json', 'pnpm-lock.yaml', 'src-tauri/Cargo.toml') != '' }}
+    if: ${{ hashFiles('package.json') != '' && hashFiles('pnpm-lock.yaml') != '' && hashFiles('src-tauri/Cargo.toml') != '' }}
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
