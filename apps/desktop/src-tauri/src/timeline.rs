@@ -49,8 +49,12 @@ pub struct TimelineDocument {
     pub video_track: Vec<VideoTrackItem>,
 }
 
-fn default_frame_rate_num() -> u32 { 30 }
-fn default_frame_rate_den() -> u32 { 1 }
+fn default_frame_rate_num() -> u32 {
+    30
+}
+fn default_frame_rate_den() -> u32 {
+    1
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -78,8 +82,14 @@ impl VideoTrackItem {
 
     pub(super) fn frames(&self) -> u64 {
         match self {
-            Self::Clip { source_in_frame, source_out_frame, .. } => source_out_frame.saturating_sub(*source_in_frame),
-            Self::Gap { duration_frames, .. } => *duration_frames,
+            Self::Clip {
+                source_in_frame,
+                source_out_frame,
+                ..
+            } => source_out_frame.saturating_sub(*source_in_frame),
+            Self::Gap {
+                duration_frames, ..
+            } => *duration_frames,
         }
     }
 }
@@ -117,7 +127,9 @@ pub struct TimelineZoomSegment {
     pub transition_duration_ms: u64,
 }
 
-fn default_transition_duration_ms() -> u64 { 250 }
+fn default_transition_duration_ms() -> u64 {
+    250
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -154,8 +166,9 @@ pub(super) struct SourceFrame {
 
 pub(super) fn ensure_timeline_table(project_dir: &Path) -> Result<(), AppError> {
     let connection = db_connection(project_dir)?;
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS timelines (
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS timelines (
             timeline_id TEXT PRIMARY KEY,
             recording_id TEXT NOT NULL UNIQUE,
             source_analysis_run_id TEXT NOT NULL,
@@ -165,13 +178,13 @@ pub(super) fn ensure_timeline_table(project_dir: &Path) -> Result<(), AppError> 
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL
         );",
-    )
-    .map_err(|_| {
-        AppError::new(
-            "TIMELINE_DATABASE_ERROR",
-            "The project's timeline index could not be initialized.",
         )
-    })?;
+        .map_err(|_| {
+            AppError::new(
+                "TIMELINE_DATABASE_ERROR",
+                "The project's timeline index could not be initialized.",
+            )
+        })?;
     Ok(())
 }
 
@@ -187,7 +200,10 @@ fn validate_source_run_id(value: &str) -> bool {
     analysis::analysis_run_id_valid(value)
 }
 
-pub(super) fn source_manifest(project_dir: &Path, run_id: &str) -> Result<(PathBuf, SourceManifest), AppError> {
+pub(super) fn source_manifest(
+    project_dir: &Path,
+    run_id: &str,
+) -> Result<(PathBuf, SourceManifest), AppError> {
     if !validate_source_run_id(run_id) {
         return Err(AppError::new(
             "INVALID_ANALYSIS_RUN_ID",
@@ -247,7 +263,11 @@ pub(super) fn source_manifest(project_dir: &Path, run_id: &str) -> Result<(PathB
 }
 
 fn known_frame_ids(manifest: &SourceManifest) -> HashSet<&str> {
-    manifest.frames.iter().map(|frame| frame.id.as_str()).collect()
+    manifest
+        .frames
+        .iter()
+        .map(|frame| frame.id.as_str())
+        .collect()
 }
 
 /// Edited milliseconds for an exact frame count. The single rounding step keeps
@@ -324,7 +344,9 @@ pub(super) fn validate_timeline(
         || !validate_source_run_id(&timeline.source_analysis_run_id)
         || timeline.recording_id.is_empty()
         || timeline.source_file_name.is_empty()
-        || Path::new(&timeline.source_file_name).file_name().and_then(|v| v.to_str())
+        || Path::new(&timeline.source_file_name)
+            .file_name()
+            .and_then(|v| v.to_str())
             != Some(timeline.source_file_name.as_str())
         || timeline.source_duration_ms == 0
         || timeline.revision == 0
@@ -364,7 +386,11 @@ pub(super) fn validate_timeline(
             ));
         }
         match item {
-            VideoTrackItem::Clip { source_in_frame, source_out_frame, .. } => {
+            VideoTrackItem::Clip {
+                source_in_frame,
+                source_out_frame,
+                ..
+            } => {
                 if source_in_frame >= source_out_frame || *source_out_frame > source_frames {
                     return Err(AppError::new(
                         "TIMELINE_VIDEO_CLIP_INVALID",
@@ -373,7 +399,9 @@ pub(super) fn validate_timeline(
                 }
                 clip_count += 1;
             }
-            VideoTrackItem::Gap { duration_frames, .. } => {
+            VideoTrackItem::Gap {
+                duration_frames, ..
+            } => {
                 if *duration_frames == 0 || *duration_frames > source_frames {
                     return Err(AppError::new(
                         "TIMELINE_VIDEO_GAP_INVALID",
@@ -442,8 +470,11 @@ pub(super) fn validate_timeline(
                         .evidence_frame_ids
                         .iter()
                         .any(|id| !known.contains(id.as_str()))
-                    || step.confidence.is_none_or(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
-                    || !["observed", "inference"].contains(&step.evidence_kind.as_deref().unwrap_or(""))
+                    || step
+                        .confidence
+                        .is_none_or(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+                    || !["observed", "inference"]
+                        .contains(&step.evidence_kind.as_deref().unwrap_or(""))
                 {
                     return Err(AppError::new(
                         "TIMELINE_EVIDENCE_INVALID",
@@ -509,11 +540,16 @@ pub(super) fn validate_timeline(
         }
     }
 
-    let mut active_zooms = timeline.zoom_segments.iter()
+    let mut active_zooms = timeline
+        .zoom_segments
+        .iter()
         .filter(|zoom| zoom.origin == "manual" || zoom.approval_status == "accepted")
         .collect::<Vec<_>>();
     active_zooms.sort_by_key(|zoom| zoom.start_ms);
-    if active_zooms.windows(2).any(|pair| pair[0].end_ms > pair[1].start_ms) {
+    if active_zooms
+        .windows(2)
+        .any(|pair| pair[0].end_ms > pair[1].start_ms)
+    {
         return Err(AppError::new(
             "TIMELINE_ZOOM_OVERLAP",
             "Accepted zoom segments cannot overlap. Adjust the active zoom time ranges before saving.",
@@ -525,7 +561,9 @@ pub(super) fn validate_timeline(
         let valid_color = |color: &str| {
             (color.len() == 7 || color.len() == 9)
                 && color.starts_with('#')
-                && color[1..].chars().all(|character| character.is_ascii_hexdigit())
+                && color[1..]
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit())
         };
         let horizontal_out_of_bounds = if annotation.alignment == "center" {
             annotation.max_width > 1.0
@@ -539,7 +577,10 @@ pub(super) fn validate_timeline(
             || !annotation_ids.insert(annotation.id.as_str())
             || annotation.text.trim().is_empty()
             || annotation.text.chars().count() > 500
-            || annotation.text.chars().any(|character| character.is_control() && character != '\n' && character != '\t')
+            || annotation
+                .text
+                .chars()
+                .any(|character| character.is_control() && character != '\n' && character != '\t')
             || !["ar", "en", "mixed"].contains(&annotation.language.as_str())
             || annotation.start_ms >= annotation.end_ms
             || annotation.end_ms > edited_duration_ms
@@ -575,13 +616,23 @@ fn migrate_timeline(
     frame_rate_num: u32,
     frame_rate_den: u32,
 ) -> Result<bool, AppError> {
-    let version = value.get("schemaVersion").and_then(Value::as_u64)
-        .ok_or_else(|| AppError::new("TIMELINE_SCHEMA_UNSUPPORTED", "The timeline schema version is missing or invalid."))?;
+    let version = value
+        .get("schemaVersion")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            AppError::new(
+                "TIMELINE_SCHEMA_UNSUPPORTED",
+                "The timeline schema version is missing or invalid.",
+            )
+        })?;
     if version == 3 {
         return Ok(false);
     }
     if version != 1 && version != 2 {
-        return Err(AppError::new("TIMELINE_SCHEMA_UNSUPPORTED", "This timeline uses an unsupported schema version."));
+        return Err(AppError::new(
+            "TIMELINE_SCHEMA_UNSUPPORTED",
+            "This timeline uses an unsupported schema version.",
+        ));
     }
     if version == 1 {
         value["schemaVersion"] = Value::from(2);
@@ -600,12 +651,20 @@ fn migrate_timeline(
     value["schemaVersion"] = Value::from(3);
     value["frameRateNum"] = Value::from(frame_rate_num.max(1));
     value["frameRateDen"] = Value::from(frame_rate_den.max(1));
-    let has_track = value.get("videoTrack")
+    let has_track = value
+        .get("videoTrack")
         .and_then(Value::as_array)
         .is_some_and(|track| !track.is_empty());
     if !has_track {
-        let source_duration_ms = value.get("sourceDurationMs").and_then(Value::as_u64).unwrap_or(0);
-        let frames = source_frame_count(source_duration_ms, frame_rate_num.max(1), frame_rate_den.max(1));
+        let source_duration_ms = value
+            .get("sourceDurationMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let frames = source_frame_count(
+            source_duration_ms,
+            frame_rate_num.max(1),
+            frame_rate_den.max(1),
+        );
         value["videoTrack"] = serde_json::json!([{
             "kind": "clip",
             "id": "clip-1",
@@ -629,12 +688,15 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
             "The timeline snapshot folder could not be created.",
         )
     })?;
-    let file_name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
-        AppError::new(
-            "TIMELINE_STORAGE_FAILED",
-            "The timeline snapshot filename is invalid.",
-        )
-    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            AppError::new(
+                "TIMELINE_STORAGE_FAILED",
+                "The timeline snapshot filename is invalid.",
+            )
+        })?;
     let temporary = parent.join(format!("{file_name}.tmp"));
     let mut file = OpenOptions::new()
         .write(true)
@@ -691,7 +753,9 @@ fn annotations_from_steps(
             }
 
             let has_arabic = text.chars().any(is_arabic_script_character);
-            let has_latin = text.chars().any(|character| character.is_ascii_alphabetic());
+            let has_latin = text
+                .chars()
+                .any(|character| character.is_ascii_alphabetic());
             let language = match (has_arabic, has_latin) {
                 (true, true) => "mixed",
                 (true, false) => "ar",
@@ -750,7 +814,9 @@ fn ensure_automatic_captions(timeline: &mut TimelineDocument) -> bool {
 
     let generated = annotations_from_steps(&timeline.steps, &timeline.language);
     for annotation in generated {
-        if let Some(existing) = timeline.annotations.iter_mut()
+        if let Some(existing) = timeline
+            .annotations
+            .iter_mut()
             .find(|existing| existing.id == annotation.id)
         {
             // Upgrade only untouched captions created by the previous automatic style.
@@ -770,8 +836,7 @@ fn ensure_automatic_captions(timeline: &mut TimelineDocument) -> bool {
         }
 
         let already_covered = timeline.annotations.iter().any(|existing| {
-            existing.start_ms == annotation.start_ms
-                && existing.end_ms == annotation.end_ms
+            existing.start_ms == annotation.start_ms && existing.end_ms == annotation.end_ms
         });
         if !already_covered {
             timeline.annotations.push(annotation);
@@ -795,10 +860,20 @@ pub fn create_timeline_from_draft(
     let project_dir = state
         .active_project
         .lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
         .as_ref()
         .cloned()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project before creating a timeline."))?;
+        .ok_or_else(|| {
+            AppError::new(
+                "NO_ACTIVE_PROJECT",
+                "Open a project before creating a timeline.",
+            )
+        })?;
     ensure_timeline_table(&project_dir)?;
     let connection = db_connection(&project_dir)?;
     let (recording_id, source_file_name, draft_path, status): (String, String, Option<String>, String) =
@@ -808,50 +883,91 @@ pub fn create_timeline_from_draft(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).map_err(|_| AppError::new("ANALYSIS_RUN_NOT_FOUND", "The completed analysis run could not be found."))?;
     if status != "completed" {
-        return Err(AppError::new("ANALYSIS_RUN_NOT_COMPLETED", "Only a successfully completed analysis draft can be converted into a timeline."));
+        return Err(AppError::new(
+            "ANALYSIS_RUN_NOT_COMPLETED",
+            "Only a successfully completed analysis draft can be converted into a timeline.",
+        ));
     }
-    let existing: Option<String> = connection.query_row(
-        "SELECT timeline_id FROM timelines WHERE recording_id=?1",
-        params![recording_id],
-        |row| row.get(0),
-    ).optional().map_err(|_| AppError::new("TIMELINE_DATABASE_ERROR", "The timeline index could not be read."))?;
+    let existing: Option<String> = connection
+        .query_row(
+            "SELECT timeline_id FROM timelines WHERE recording_id=?1",
+            params![recording_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| {
+            AppError::new(
+                "TIMELINE_DATABASE_ERROR",
+                "The timeline index could not be read.",
+            )
+        })?;
     if existing.is_some() {
-        return Err(AppError::new("TIMELINE_ALREADY_EXISTS", "This recording already has an editable timeline. Open the existing timeline instead."));
+        return Err(AppError::new(
+            "TIMELINE_ALREADY_EXISTS",
+            "This recording already has an editable timeline. Open the existing timeline instead.",
+        ));
     }
     let (run_dir, manifest) = source_manifest(&project_dir, &run_id)?;
     if manifest.recording_id != recording_id || manifest.source_file_name != source_file_name {
-        return Err(AppError::new("ANALYSIS_MANIFEST_MISMATCH", "The analysis manifest does not match the source recording."));
+        return Err(AppError::new(
+            "ANALYSIS_MANIFEST_MISMATCH",
+            "The analysis manifest does not match the source recording.",
+        ));
     }
     let draft_path = PathBuf::from(draft_path.ok_or_else(|| {
-        AppError::new("ANALYSIS_DRAFT_NOT_FOUND", "The analysis run does not contain a completed tutorial draft.")
+        AppError::new(
+            "ANALYSIS_DRAFT_NOT_FOUND",
+            "The analysis run does not contain a completed tutorial draft.",
+        )
     })?);
     let canonical_draft = draft_path.canonicalize().map_err(|_| {
-        AppError::new("ANALYSIS_DRAFT_NOT_FOUND", "The tutorial draft could not be read.")
+        AppError::new(
+            "ANALYSIS_DRAFT_NOT_FOUND",
+            "The tutorial draft could not be read.",
+        )
     })?;
     if !canonical_draft.starts_with(&run_dir) {
-        return Err(AppError::new("ANALYSIS_PATH_INVALID", "The tutorial draft is outside its managed analysis folder."));
+        return Err(AppError::new(
+            "ANALYSIS_PATH_INVALID",
+            "The tutorial draft is outside its managed analysis folder.",
+        ));
     }
-    let draft: analysis::AnalysisDraft = serde_json::from_slice(&fs::read(&canonical_draft).map_err(|_| {
-        AppError::new("ANALYSIS_DRAFT_NOT_FOUND", "The tutorial draft could not be read.")
-    })?).map_err(|_| AppError::new("ANALYSIS_DRAFT_INVALID", "The tutorial draft is invalid."))?;
+    let draft: analysis::AnalysisDraft =
+        serde_json::from_slice(&fs::read(&canonical_draft).map_err(|_| {
+            AppError::new(
+                "ANALYSIS_DRAFT_NOT_FOUND",
+                "The tutorial draft could not be read.",
+            )
+        })?)
+        .map_err(|_| AppError::new("ANALYSIS_DRAFT_INVALID", "The tutorial draft is invalid."))?;
 
-    let steps = draft.steps.into_iter().map(|step| TimelineStep {
-        id: step.id,
-        title: step.title,
-        description: step.description,
-        start_ms: step.start_ms,
-        end_ms: step.end_ms,
-        origin: "ai".to_string(),
-        evidence_frame_ids: step.evidence_frame_ids,
-        confidence: Some(step.confidence),
-        evidence_kind: Some(step.evidence_kind),
-    }).collect::<Vec<_>>();
+    let steps = draft
+        .steps
+        .into_iter()
+        .map(|step| TimelineStep {
+            id: step.id,
+            title: step.title,
+            description: step.description,
+            start_ms: step.start_ms,
+            end_ms: step.end_ms,
+            origin: "ai".to_string(),
+            evidence_frame_ids: step.evidence_frame_ids,
+            confidence: Some(step.confidence),
+            evidence_kind: Some(step.evidence_kind),
+        })
+        .collect::<Vec<_>>();
     let annotations = annotations_from_steps(&steps, &draft.language);
     let (_, recording_path) = analysis::resolve_recording(&project_dir, &recording_id)?;
     let video = super::render::probe_video(&recording_path)?;
-    let (frame_rate_num, frame_rate_den) = frame_rate_rational(&video.frame_rate)
-        .ok_or_else(|| AppError::new("VIDEO_FRAME_RATE_INVALID", "The source frame rate could not be determined for the video track."))?;
-    let source_frames = source_frame_count(manifest.source_duration_ms, frame_rate_num, frame_rate_den);
+    let (frame_rate_num, frame_rate_den) =
+        frame_rate_rational(&video.frame_rate).ok_or_else(|| {
+            AppError::new(
+                "VIDEO_FRAME_RATE_INVALID",
+                "The source frame rate could not be determined for the video track.",
+            )
+        })?;
+    let source_frames =
+        source_frame_count(manifest.source_duration_ms, frame_rate_num, frame_rate_den);
 
     let created_at_ms = now_ms();
     let timeline_id = format!("t{}-{}", created_at_ms, std::process::id());
@@ -868,21 +984,25 @@ pub fn create_timeline_from_draft(
         status: "draft".to_string(),
         language: draft.language.clone(),
         steps,
-        zoom_segments: draft.zoom_suggestions.into_iter().map(|zoom| TimelineZoomSegment {
-            id: zoom.id,
-            start_ms: zoom.start_ms,
-            end_ms: zoom.end_ms,
-            x: zoom.x,
-            y: zoom.y,
-            width: zoom.width,
-            height: zoom.height,
-            target_scale: zoom.target_scale,
-            rationale: zoom.rationale,
-            evidence_frame_ids: zoom.evidence_frame_ids,
-            origin: "ai".to_string(),
-            approval_status: "pending".to_string(),
-            transition_duration_ms: 250,
-        }).collect(),
+        zoom_segments: draft
+            .zoom_suggestions
+            .into_iter()
+            .map(|zoom| TimelineZoomSegment {
+                id: zoom.id,
+                start_ms: zoom.start_ms,
+                end_ms: zoom.end_ms,
+                x: zoom.x,
+                y: zoom.y,
+                width: zoom.width,
+                height: zoom.height,
+                target_scale: zoom.target_scale,
+                rationale: zoom.rationale,
+                evidence_frame_ids: zoom.evidence_frame_ids,
+                origin: "ai".to_string(),
+                approval_status: "pending".to_string(),
+                transition_duration_ms: 250,
+            })
+            .collect(),
         annotations,
         caption_generation_version: 2,
         frame_rate_num,
@@ -897,15 +1017,43 @@ pub fn create_timeline_from_draft(
     let relative_snapshot = format!("{}/revision-1.json", timeline_id);
     let snapshot_dir = project_dir.join("timeline").join(&timeline_id);
     let root = project_dir.join("timeline");
-    fs::create_dir_all(&root).map_err(|_| AppError::new("TIMELINE_STORAGE_FAILED", "The project's timeline folder could not be created."))?;
-    let canonical_root = root.canonicalize().map_err(|_| AppError::new("TIMELINE_STORAGE_FAILED", "The project's timeline folder is unavailable."))?;
-    fs::create_dir_all(&snapshot_dir).map_err(|_| AppError::new("TIMELINE_STORAGE_FAILED", "The timeline snapshot folder could not be created."))?;
-    let canonical_dir = snapshot_dir.canonicalize().map_err(|_| AppError::new("TIMELINE_STORAGE_FAILED", "The timeline snapshot folder is unavailable."))?;
+    fs::create_dir_all(&root).map_err(|_| {
+        AppError::new(
+            "TIMELINE_STORAGE_FAILED",
+            "The project's timeline folder could not be created.",
+        )
+    })?;
+    let canonical_root = root.canonicalize().map_err(|_| {
+        AppError::new(
+            "TIMELINE_STORAGE_FAILED",
+            "The project's timeline folder is unavailable.",
+        )
+    })?;
+    fs::create_dir_all(&snapshot_dir).map_err(|_| {
+        AppError::new(
+            "TIMELINE_STORAGE_FAILED",
+            "The timeline snapshot folder could not be created.",
+        )
+    })?;
+    let canonical_dir = snapshot_dir.canonicalize().map_err(|_| {
+        AppError::new(
+            "TIMELINE_STORAGE_FAILED",
+            "The timeline snapshot folder is unavailable.",
+        )
+    })?;
     if !canonical_dir.starts_with(&canonical_root) {
-        return Err(AppError::new("TIMELINE_PATH_INVALID", "The timeline snapshot folder is outside this project."));
+        return Err(AppError::new(
+            "TIMELINE_PATH_INVALID",
+            "The timeline snapshot folder is outside this project.",
+        ));
     }
     let snapshot_path = canonical_dir.join("revision-1.json");
-    let bytes = serde_json::to_vec_pretty(&timeline).map_err(|_| AppError::new("TIMELINE_SERIALIZATION_FAILED", "The timeline could not be serialized."))?;
+    let bytes = serde_json::to_vec_pretty(&timeline).map_err(|_| {
+        AppError::new(
+            "TIMELINE_SERIALIZATION_FAILED",
+            "The timeline could not be serialized.",
+        )
+    })?;
     atomic_write(&snapshot_path, &bytes)?;
     connection.execute(
         "INSERT INTO timelines (timeline_id, recording_id, source_analysis_run_id, schema_version, current_revision, current_snapshot, created_at_ms, updated_at_ms)
@@ -923,10 +1071,17 @@ pub fn get_timeline_for_recording(
     let project_dir = state
         .active_project
         .lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
         .as_ref()
         .cloned()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project to view its timeline."))?;
+        .ok_or_else(|| {
+            AppError::new("NO_ACTIVE_PROJECT", "Open a project to view its timeline.")
+        })?;
     ensure_timeline_table(&project_dir)?;
     let connection = db_connection(&project_dir)?;
     let row: Option<(String, String, i64, String)> = connection.query_row(
@@ -938,38 +1093,88 @@ pub fn get_timeline_for_recording(
         return Ok(None);
     };
     if !valid_timeline_id(&timeline_id) || !validate_source_run_id(&run_id) || revision < 1 {
-        return Err(AppError::new("TIMELINE_INDEX_INVALID", "The project's timeline index contains invalid metadata."));
+        return Err(AppError::new(
+            "TIMELINE_INDEX_INVALID",
+            "The project's timeline index contains invalid metadata.",
+        ));
     }
-    let root = project_dir.join("timeline").canonicalize().map_err(|_| AppError::new("TIMELINE_NOT_FOUND", "The timeline folder could not be found."))?;
-    let timeline_dir = root.join(&timeline_id).canonicalize().map_err(|_| AppError::new("TIMELINE_NOT_FOUND", "The timeline snapshot folder could not be found."))?;
+    let root = project_dir.join("timeline").canonicalize().map_err(|_| {
+        AppError::new(
+            "TIMELINE_NOT_FOUND",
+            "The timeline folder could not be found.",
+        )
+    })?;
+    let timeline_dir = root.join(&timeline_id).canonicalize().map_err(|_| {
+        AppError::new(
+            "TIMELINE_NOT_FOUND",
+            "The timeline snapshot folder could not be found.",
+        )
+    })?;
     if !timeline_dir.starts_with(&root) {
-        return Err(AppError::new("TIMELINE_PATH_INVALID", "The timeline snapshot folder is outside the managed project directory."));
+        return Err(AppError::new(
+            "TIMELINE_PATH_INVALID",
+            "The timeline snapshot folder is outside the managed project directory.",
+        ));
     }
     let expected_name = format!("revision-{revision}.json");
     if current_snapshot != format!("{timeline_id}/{expected_name}") {
-        return Err(AppError::new("TIMELINE_INDEX_INVALID", "The active timeline snapshot pointer is invalid."));
+        return Err(AppError::new(
+            "TIMELINE_INDEX_INVALID",
+            "The active timeline snapshot pointer is invalid.",
+        ));
     }
-    let snapshot = timeline_dir.join(expected_name).canonicalize().map_err(|_| AppError::new("TIMELINE_NOT_FOUND", "The current timeline snapshot could not be found."))?;
+    let snapshot = timeline_dir
+        .join(expected_name)
+        .canonicalize()
+        .map_err(|_| {
+            AppError::new(
+                "TIMELINE_NOT_FOUND",
+                "The current timeline snapshot could not be found.",
+            )
+        })?;
     if !snapshot.starts_with(&timeline_dir) {
-        return Err(AppError::new("TIMELINE_PATH_INVALID", "The current timeline snapshot is outside its managed folder."));
+        return Err(AppError::new(
+            "TIMELINE_PATH_INVALID",
+            "The current timeline snapshot is outside its managed folder.",
+        ));
     }
-    let raw = fs::read(&snapshot).map_err(|_| AppError::new("TIMELINE_NOT_FOUND", "The current timeline snapshot could not be read."))?;
-    let mut value: Value = serde_json::from_slice(&raw)
-        .map_err(|_| AppError::new("TIMELINE_SNAPSHOT_INVALID", "The current timeline snapshot is invalid."))?;
+    let raw = fs::read(&snapshot).map_err(|_| {
+        AppError::new(
+            "TIMELINE_NOT_FOUND",
+            "The current timeline snapshot could not be read.",
+        )
+    })?;
+    let mut value: Value = serde_json::from_slice(&raw).map_err(|_| {
+        AppError::new(
+            "TIMELINE_SNAPSHOT_INVALID",
+            "The current timeline snapshot is invalid.",
+        )
+    })?;
     // Older snapshots have no frame rate. Probe the immutable source once so the
     // migrated full-length clip begins on the real frame grid.
-    let version = value.get("schemaVersion").and_then(Value::as_u64).unwrap_or(0);
+    let version = value
+        .get("schemaVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let (frame_rate_num, frame_rate_den) = if version < 3 {
         let (_, recording_path) = analysis::resolve_recording(&project_dir, &recording_id)?;
         let video = super::render::probe_video(&recording_path)?;
-        frame_rate_rational(&video.frame_rate)
-            .ok_or_else(|| AppError::new("VIDEO_FRAME_RATE_INVALID", "The source frame rate could not be determined while upgrading this timeline."))?
+        frame_rate_rational(&video.frame_rate).ok_or_else(|| {
+            AppError::new(
+                "VIDEO_FRAME_RATE_INVALID",
+                "The source frame rate could not be determined while upgrading this timeline.",
+            )
+        })?
     } else {
         (30, 1)
     };
     let migrated = migrate_timeline(&mut value, frame_rate_num, frame_rate_den)?;
-    let mut timeline: TimelineDocument = serde_json::from_value(value)
-        .map_err(|_| AppError::new("TIMELINE_SNAPSHOT_INVALID", "The current timeline snapshot is invalid."))?;
+    let mut timeline: TimelineDocument = serde_json::from_value(value).map_err(|_| {
+        AppError::new(
+            "TIMELINE_SNAPSHOT_INVALID",
+            "The current timeline snapshot is invalid.",
+        )
+    })?;
     let mut updated = migrated;
     if ensure_automatic_captions(&mut timeline) {
         updated = true;
@@ -981,8 +1186,12 @@ pub fn get_timeline_for_recording(
         let next_name = format!("revision-{}.json", timeline.revision);
         let next_relative = format!("{}/{}", timeline_id, next_name);
         let next_path = timeline_dir.join(next_name);
-        let bytes = serde_json::to_vec_pretty(&timeline)
-            .map_err(|_| AppError::new("TIMELINE_SERIALIZATION_FAILED", "The migrated timeline could not be serialized."))?;
+        let bytes = serde_json::to_vec_pretty(&timeline).map_err(|_| {
+            AppError::new(
+                "TIMELINE_SERIALIZATION_FAILED",
+                "The migrated timeline could not be serialized.",
+            )
+        })?;
         validate_timeline(&timeline, &manifest)?;
         atomic_write(&next_path, &bytes)?;
         let changed = connection.execute(
@@ -992,12 +1201,21 @@ pub fn get_timeline_for_recording(
         ).map_err(|_| AppError::new("TIMELINE_DATABASE_ERROR", "The migrated timeline index could not be updated."))?;
         if changed != 1 {
             let _ = fs::remove_file(next_path);
-            return Err(AppError::new("TIMELINE_REVISION_CONFLICT", "The timeline changed while its schema was being upgraded. Reload it."));
+            return Err(AppError::new(
+                "TIMELINE_REVISION_CONFLICT",
+                "The timeline changed while its schema was being upgraded. Reload it.",
+            ));
         }
     }
     validate_timeline(&timeline, &manifest)?;
-    if timeline.timeline_id != timeline_id || timeline.revision != (revision as u64 + u64::from(updated)) || timeline.recording_id != recording_id {
-        return Err(AppError::new("TIMELINE_INDEX_MISMATCH", "The current timeline snapshot does not match the project index."));
+    if timeline.timeline_id != timeline_id
+        || timeline.revision != (revision as u64 + u64::from(updated))
+        || timeline.recording_id != recording_id
+    {
+        return Err(AppError::new(
+            "TIMELINE_INDEX_MISMATCH",
+            "The current timeline snapshot does not match the project index.",
+        ));
     }
     Ok(Some(timeline))
 }
@@ -1009,18 +1227,36 @@ pub fn save_timeline(
     state: State<'_, AppState>,
 ) -> Result<TimelineDocument, AppError> {
     if !valid_timeline_id(&timeline.timeline_id) {
-        return Err(AppError::new("INVALID_TIMELINE_ID", "The timeline identifier is invalid."));
+        return Err(AppError::new(
+            "INVALID_TIMELINE_ID",
+            "The timeline identifier is invalid.",
+        ));
     }
     let project_dir = state
         .active_project
         .lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
         .as_ref()
         .cloned()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project before saving a timeline."))?;
+        .ok_or_else(|| {
+            AppError::new(
+                "NO_ACTIVE_PROJECT",
+                "Open a project before saving a timeline.",
+            )
+        })?;
     ensure_timeline_table(&project_dir)?;
     let connection = db_connection(&project_dir)?;
-    connection.execute_batch("BEGIN IMMEDIATE").map_err(|_| AppError::new("TIMELINE_DATABASE_ERROR", "The timeline could not acquire the project write lock."))?;
+    connection.execute_batch("BEGIN IMMEDIATE").map_err(|_| {
+        AppError::new(
+            "TIMELINE_DATABASE_ERROR",
+            "The timeline could not acquire the project write lock.",
+        )
+    })?;
     let (recording_id, run_id, current_revision, snapshot): (String, String, i64, String) =
         connection.query_row(
             "SELECT recording_id, source_analysis_run_id, current_revision, current_snapshot FROM timelines WHERE timeline_id=?1",
@@ -1034,27 +1270,59 @@ pub fn save_timeline(
         || timeline.recording_id != recording_id
         || timeline.source_analysis_run_id != run_id
     {
-        return Err(AppError::new("TIMELINE_METADATA_IMMUTABLE", "The timeline source or revision metadata cannot be changed by the editor."));
+        return Err(AppError::new(
+            "TIMELINE_METADATA_IMMUTABLE",
+            "The timeline source or revision metadata cannot be changed by the editor.",
+        ));
     }
     let (run_dir, manifest) = source_manifest(&project_dir, &run_id)?;
     let _ = run_dir;
     validate_timeline(&timeline, &manifest)?;
-    let current_file = format!("{}/revision-{}.json", timeline.timeline_id, expected_revision);
+    let current_file = format!(
+        "{}/revision-{}.json",
+        timeline.timeline_id, expected_revision
+    );
     if snapshot != current_file {
-        return Err(AppError::new("TIMELINE_INDEX_INVALID", "The current snapshot pointer does not match the expected revision."));
+        return Err(AppError::new(
+            "TIMELINE_INDEX_INVALID",
+            "The current snapshot pointer does not match the expected revision.",
+        ));
     }
-    let current_path = project_dir.join("timeline").join(&current_file).canonicalize().map_err(|_| {
-        AppError::new("TIMELINE_NOT_FOUND", "The previous timeline revision could not be read.")
-    })?;
+    let current_path = project_dir
+        .join("timeline")
+        .join(&current_file)
+        .canonicalize()
+        .map_err(|_| {
+            AppError::new(
+                "TIMELINE_NOT_FOUND",
+                "The previous timeline revision could not be read.",
+            )
+        })?;
     let root = project_dir.join("timeline").canonicalize().map_err(|_| {
-        AppError::new("TIMELINE_NOT_FOUND", "The project timeline folder is unavailable.")
+        AppError::new(
+            "TIMELINE_NOT_FOUND",
+            "The project timeline folder is unavailable.",
+        )
     })?;
     if !current_path.starts_with(&root) {
-        return Err(AppError::new("TIMELINE_PATH_INVALID", "The previous timeline revision is outside the managed project folder."));
+        return Err(AppError::new(
+            "TIMELINE_PATH_INVALID",
+            "The previous timeline revision is outside the managed project folder.",
+        ));
     }
-    let previous: TimelineDocument = serde_json::from_slice(&fs::read(current_path).map_err(|_| {
-        AppError::new("TIMELINE_NOT_FOUND", "The previous timeline revision could not be read.")
-    })?).map_err(|_| AppError::new("TIMELINE_SNAPSHOT_INVALID", "The previous timeline revision is invalid."))?;
+    let previous: TimelineDocument =
+        serde_json::from_slice(&fs::read(current_path).map_err(|_| {
+            AppError::new(
+                "TIMELINE_NOT_FOUND",
+                "The previous timeline revision could not be read.",
+            )
+        })?)
+        .map_err(|_| {
+            AppError::new(
+                "TIMELINE_SNAPSHOT_INVALID",
+                "The previous timeline revision is invalid.",
+            )
+        })?;
     timeline.created_at_ms = previous.created_at_ms;
     timeline.caption_generation_version = previous.caption_generation_version;
     timeline.updated_at_ms = now_ms();
@@ -1062,15 +1330,27 @@ pub fn save_timeline(
     validate_timeline(&timeline, &manifest)?;
     let next_file_name = format!("revision-{}.json", timeline.revision);
     let next_relative = format!("{}/{next_file_name}", timeline.timeline_id);
-    let timeline_dir = root.join(&timeline.timeline_id).canonicalize().map_err(|_| {
-        AppError::new("TIMELINE_NOT_FOUND", "The timeline folder could not be found.")
-    })?;
+    let timeline_dir = root
+        .join(&timeline.timeline_id)
+        .canonicalize()
+        .map_err(|_| {
+            AppError::new(
+                "TIMELINE_NOT_FOUND",
+                "The timeline folder could not be found.",
+            )
+        })?;
     if !timeline_dir.starts_with(&root) {
-        return Err(AppError::new("TIMELINE_PATH_INVALID", "The timeline folder is outside the managed project directory."));
+        return Err(AppError::new(
+            "TIMELINE_PATH_INVALID",
+            "The timeline folder is outside the managed project directory.",
+        ));
     }
     let next_path = timeline_dir.join(&next_file_name);
     let bytes = serde_json::to_vec_pretty(&timeline).map_err(|_| {
-        AppError::new("TIMELINE_SERIALIZATION_FAILED", "The timeline could not be serialized.")
+        AppError::new(
+            "TIMELINE_SERIALIZATION_FAILED",
+            "The timeline could not be serialized.",
+        )
     })?;
     atomic_write(&next_path, &bytes)?;
     let updated = connection.execute(
@@ -1081,11 +1361,17 @@ pub fn save_timeline(
     if updated != 1 {
         let _ = connection.execute_batch("ROLLBACK");
         let _ = fs::remove_file(&next_path);
-        return Err(AppError::new("TIMELINE_REVISION_CONFLICT", "A newer timeline revision already exists. Reload before saving."));
+        return Err(AppError::new(
+            "TIMELINE_REVISION_CONFLICT",
+            "A newer timeline revision already exists. Reload before saving.",
+        ));
     }
     connection.execute_batch("COMMIT").map_err(|_| {
         let _ = fs::remove_file(&next_path);
-        AppError::new("TIMELINE_DATABASE_ERROR", "The timeline index could not commit the new revision.")
+        AppError::new(
+            "TIMELINE_DATABASE_ERROR",
+            "The timeline index could not commit the new revision.",
+        )
     })?;
     Ok(timeline)
 }
@@ -1100,7 +1386,9 @@ mod tests {
             recording_id: "capture.mp4".to_string(),
             source_file_name: "capture.mp4".to_string(),
             source_duration_ms: 10_000,
-            frames: vec![SourceFrame { id: "frame-000".to_string() }],
+            frames: vec![SourceFrame {
+                id: "frame-000".to_string(),
+            }],
         }
     }
 
@@ -1186,7 +1474,8 @@ mod tests {
                 ..example_timeline()
             },
             &example_manifest(),
-        ).is_ok());
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1320,7 +1609,9 @@ mod tests {
         overlapping.end_ms = 4000;
         timeline.zoom_segments.push(overlapping.clone());
         assert_eq!(
-            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            validate_timeline(&timeline, &example_manifest())
+                .unwrap_err()
+                .code,
             "TIMELINE_ZOOM_OVERLAP"
         );
         timeline.zoom_segments[0].approval_status = "pending".to_string();
@@ -1351,7 +1642,9 @@ mod tests {
 
         timeline.annotations[0].x = 0.4;
         assert_eq!(
-            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            validate_timeline(&timeline, &example_manifest())
+                .unwrap_err()
+                .code,
             "TIMELINE_ANNOTATION_INVALID"
         );
     }
@@ -1376,7 +1669,9 @@ mod tests {
             origin: "manual".to_string(),
         });
         assert_eq!(
-            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            validate_timeline(&timeline, &example_manifest())
+                .unwrap_err()
+                .code,
             "TIMELINE_ANNOTATION_INVALID"
         );
     }
@@ -1415,9 +1710,12 @@ mod tests {
         });
         assert!(migrate_timeline(&mut value, 60, 1).unwrap());
         assert_eq!(value["schemaVersion"], 3);
-        assert_eq!(value["videoTrack"], serde_json::json!([{
-            "kind": "clip", "id": "clip-1", "sourceInFrame": 0, "sourceOutFrame": 300,
-        }]));
+        assert_eq!(
+            value["videoTrack"],
+            serde_json::json!([{
+                "kind": "clip", "id": "clip-1", "sourceInFrame": 0, "sourceOutFrame": 300,
+            }])
+        );
         assert_eq!(value["steps"][0]["endMs"], 5_000);
         // Re-running the migration is a no-op.
         assert!(!migrate_timeline(&mut value, 60, 1).unwrap());
@@ -1427,9 +1725,20 @@ mod tests {
     fn split_clips_and_gaps_form_a_valid_edited_programme() {
         let mut timeline = example_timeline();
         timeline.video_track = vec![
-            VideoTrackItem::Clip { id: "clip-a".into(), source_in_frame: 0, source_out_frame: 90 },
-            VideoTrackItem::Gap { id: "gap-a".into(), duration_frames: 30 },
-            VideoTrackItem::Clip { id: "clip-b".into(), source_in_frame: 150, source_out_frame: 300 },
+            VideoTrackItem::Clip {
+                id: "clip-a".into(),
+                source_in_frame: 0,
+                source_out_frame: 90,
+            },
+            VideoTrackItem::Gap {
+                id: "gap-a".into(),
+                duration_frames: 30,
+            },
+            VideoTrackItem::Clip {
+                id: "clip-b".into(),
+                source_in_frame: 150,
+                source_out_frame: 300,
+            },
         ];
         timeline.steps[0].end_ms = 1_000;
         assert!(validate_timeline(&timeline, &example_manifest()).is_ok());
@@ -1440,15 +1749,21 @@ mod tests {
     fn rejects_clip_outside_source_frames_and_empty_tracks() {
         let mut timeline = example_timeline();
         timeline.video_track[0] = VideoTrackItem::Clip {
-            id: "clip-1".into(), source_in_frame: 0, source_out_frame: 301,
+            id: "clip-1".into(),
+            source_in_frame: 0,
+            source_out_frame: 301,
         };
         assert_eq!(
-            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            validate_timeline(&timeline, &example_manifest())
+                .unwrap_err()
+                .code,
             "TIMELINE_VIDEO_CLIP_INVALID"
         );
         timeline.video_track.clear();
         assert_eq!(
-            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            validate_timeline(&timeline, &example_manifest())
+                .unwrap_err()
+                .code,
             "TIMELINE_VIDEO_TRACK_INVALID"
         );
     }
@@ -1458,16 +1773,30 @@ mod tests {
         let mut timeline = example_timeline();
         // A 10 s source trimmed to 5 s can't show a caption that ends at 8 s.
         timeline.video_track = vec![VideoTrackItem::Clip {
-            id: "clip-1".into(), source_in_frame: 0, source_out_frame: 150,
+            id: "clip-1".into(),
+            source_in_frame: 0,
+            source_out_frame: 150,
         }];
         timeline.annotations.push(TimelineAnnotation {
-            id: "caption-1".into(), text: "Too late".into(), language: "en".into(),
-            start_ms: 4_000, end_ms: 8_000, x: 0.5, y: 0.92, max_width: 0.84,
-            font_size: 44, foreground: "#FFFFFF".into(), background: "#000000B3".into(),
-            alignment: "center".into(), direction: "ltr".into(), origin: "manual".into(),
+            id: "caption-1".into(),
+            text: "Too late".into(),
+            language: "en".into(),
+            start_ms: 4_000,
+            end_ms: 8_000,
+            x: 0.5,
+            y: 0.92,
+            max_width: 0.84,
+            font_size: 44,
+            foreground: "#FFFFFF".into(),
+            background: "#000000B3".into(),
+            alignment: "center".into(),
+            direction: "ltr".into(),
+            origin: "manual".into(),
         });
         assert_eq!(
-            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            validate_timeline(&timeline, &example_manifest())
+                .unwrap_err()
+                .code,
             "TIMELINE_ANNOTATION_INVALID"
         );
     }
@@ -1491,7 +1820,9 @@ mod tests {
         let mut timeline = example_timeline();
         timeline.steps[0].end_ms = 10_001;
         assert_eq!(
-            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            validate_timeline(&timeline, &example_manifest())
+                .unwrap_err()
+                .code,
             "TIMELINE_STEP_INVALID"
         );
     }
@@ -1505,7 +1836,9 @@ mod tests {
         second.end_ms = 1500;
         timeline.steps.push(second);
         assert_eq!(
-            validate_timeline(&timeline, &example_manifest()).unwrap_err().code,
+            validate_timeline(&timeline, &example_manifest())
+                .unwrap_err()
+                .code,
             "TIMELINE_STEP_INVALID"
         );
     }

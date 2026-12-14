@@ -193,33 +193,42 @@ fn alternate_gemini_model(model: &str) -> Option<&'static str> {
     }
 }
 
-fn migrate_legacy_gemini_model_settings(
-    connection: &rusqlite::Connection,
-) -> Result<(), AppError> {
-    connection.execute(
-        "UPDATE gemini_model_settings
+fn migrate_legacy_gemini_model_settings(connection: &rusqlite::Connection) -> Result<(), AppError> {
+    connection
+        .execute(
+            "UPDATE gemini_model_settings
          SET primary_model=?1
          WHERE primary_model IN (?2, ?3)",
-        params![
-            GEMINI_MODEL_FLASH,
-            LEGACY_GEMINI_MODEL_HYDROGEN,
-            LEGACY_GEMINI_MODEL_FLASH
-        ],
-    ).map_err(|_| {
-        AppError::new(
-            "GEMINI_SETTINGS_MIGRATION_FAILED",
-            "The project's previous Gemini model preference could not be migrated.",
+            params![
+                GEMINI_MODEL_FLASH,
+                LEGACY_GEMINI_MODEL_HYDROGEN,
+                LEGACY_GEMINI_MODEL_FLASH
+            ],
         )
-    })?;
+        .map_err(|_| {
+            AppError::new(
+                "GEMINI_SETTINGS_MIGRATION_FAILED",
+                "The project's previous Gemini model preference could not be migrated.",
+            )
+        })?;
     Ok(())
 }
 
-fn settings_from_connection(connection: &rusqlite::Connection) -> Result<GeminiModelSettings, AppError> {
-    let (primary_model, automatic_fallback): (String, i64) = connection.query_row(
-        "SELECT primary_model, automatic_fallback FROM gemini_model_settings WHERE id=1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).map_err(|_| AppError::new("GEMINI_SETTINGS_READ_FAILED", "Gemini model settings could not be read from this project."))?;
+fn settings_from_connection(
+    connection: &rusqlite::Connection,
+) -> Result<GeminiModelSettings, AppError> {
+    let (primary_model, automatic_fallback): (String, i64) = connection
+        .query_row(
+            "SELECT primary_model, automatic_fallback FROM gemini_model_settings WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| {
+            AppError::new(
+                "GEMINI_SETTINGS_READ_FAILED",
+                "Gemini model settings could not be read from this project.",
+            )
+        })?;
 
     if !is_supported_gemini_model(&primary_model) {
         return Err(AppError::new("GEMINI_MODEL_UNSUPPORTED", "This project stores an unsupported Gemini model. Choose a supported model in the Gemini settings."));
@@ -230,7 +239,11 @@ fn settings_from_connection(connection: &rusqlite::Connection) -> Result<GeminiM
     } else {
         None
     };
-    Ok(GeminiModelSettings { primary_model, fallback_model, automatic_fallback })
+    Ok(GeminiModelSettings {
+        primary_model,
+        fallback_model,
+        automatic_fallback,
+    })
 }
 
 fn now_ms() -> u64 {
@@ -246,11 +259,26 @@ fn keyring_entry() -> Result<Entry, AppError> {
 }
 
 #[tauri::command]
-pub fn get_gemini_model_settings(state: State<'_, AppState>) -> Result<GeminiModelSettings, AppError> {
-    let project_dir = state.active_project.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
-        .as_ref().cloned()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project before configuring its AI analysis settings."))?;
+pub fn get_gemini_model_settings(
+    state: State<'_, AppState>,
+) -> Result<GeminiModelSettings, AppError> {
+    let project_dir = state
+        .active_project
+        .lock()
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| {
+            AppError::new(
+                "NO_ACTIVE_PROJECT",
+                "Open a project before configuring its AI analysis settings.",
+            )
+        })?;
     ensure_analysis_table(&project_dir)?;
     let connection = db_connection(&project_dir)?;
     settings_from_connection(&connection)
@@ -268,16 +296,39 @@ pub fn save_gemini_model_settings(
             "Choose Gemini 3.6 Flash, Gemini 3.5 Flash Lite, or Gemini 3.1 Pro Preview.",
         ));
     }
-    let project_dir = state.active_project.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
-        .as_ref().cloned()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project before configuring its AI analysis settings."))?;
+    let project_dir = state
+        .active_project
+        .lock()
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| {
+            AppError::new(
+                "NO_ACTIVE_PROJECT",
+                "Open a project before configuring its AI analysis settings.",
+            )
+        })?;
     ensure_analysis_table(&project_dir)?;
     let connection = db_connection(&project_dir)?;
-    connection.execute(
-        "UPDATE gemini_model_settings SET primary_model=?1, automatic_fallback=?2 WHERE id=1",
-        params![primary_model, if automatic_fallback { 1_i64 } else { 0_i64 }],
-    ).map_err(|_| AppError::new("GEMINI_SETTINGS_WRITE_FAILED", "Gemini model settings could not be saved in this project."))?;
+    connection
+        .execute(
+            "UPDATE gemini_model_settings SET primary_model=?1, automatic_fallback=?2 WHERE id=1",
+            params![
+                primary_model,
+                if automatic_fallback { 1_i64 } else { 0_i64 }
+            ],
+        )
+        .map_err(|_| {
+            AppError::new(
+                "GEMINI_SETTINGS_WRITE_FAILED",
+                "Gemini model settings could not be saved in this project.",
+            )
+        })?;
     settings_from_connection(&connection)
 }
 
@@ -295,11 +346,18 @@ pub fn get_gemini_key_status() -> Result<GeminiKeyStatus, AppError> {
 pub fn save_gemini_api_key(api_key: String) -> Result<GeminiKeyStatus, AppError> {
     let key = api_key.trim();
     if key.len() < 20 || key.len() > 512 || key.chars().any(char::is_control) {
-        return Err(AppError::new("INVALID_API_KEY", "Enter a valid Gemini API key. The key must be between 20 and 512 characters."));
+        return Err(AppError::new(
+            "INVALID_API_KEY",
+            "Enter a valid Gemini API key. The key must be between 20 and 512 characters.",
+        ));
     }
     let entry = keyring_entry()?;
-    entry.set_password(key)
-        .map_err(|_| AppError::new("CREDENTIAL_STORE_WRITE_FAILED", "The Gemini API key could not be saved in the Linux credential store."))?;
+    entry.set_password(key).map_err(|_| {
+        AppError::new(
+            "CREDENTIAL_STORE_WRITE_FAILED",
+            "The Gemini API key could not be saved in the Linux credential store.",
+        )
+    })?;
     Ok(GeminiKeyStatus { configured: true })
 }
 
@@ -308,15 +366,21 @@ pub fn delete_gemini_api_key() -> Result<GeminiKeyStatus, AppError> {
     let entry = keyring_entry()?;
     match entry.delete_credential() {
         Ok(()) => Ok(GeminiKeyStatus { configured: false }),
-        Err(error) if error.to_string().contains("NoEntry") => Ok(GeminiKeyStatus { configured: false }),
-        Err(_) => Err(AppError::new("CREDENTIAL_STORE_WRITE_FAILED", "The Gemini API key could not be removed from the Linux credential store.")),
+        Err(error) if error.to_string().contains("NoEntry") => {
+            Ok(GeminiKeyStatus { configured: false })
+        }
+        Err(_) => Err(AppError::new(
+            "CREDENTIAL_STORE_WRITE_FAILED",
+            "The Gemini API key could not be removed from the Linux credential store.",
+        )),
     }
 }
 
 pub(super) fn ensure_analysis_table(project_dir: &Path) -> Result<(), AppError> {
     let connection = db_connection(project_dir)?;
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS analysis_runs (
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS analysis_runs (
             id TEXT PRIMARY KEY,
             recording_id TEXT NOT NULL,
             source_file_name TEXT NOT NULL,
@@ -337,16 +401,38 @@ pub(super) fn ensure_analysis_table(project_dir: &Path) -> Result<(), AppError> 
             draft_path TEXT,
             consent_at TEXT,
             error_code TEXT
-        );"
-    ).map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The analysis history table could not be initialized."))?;
+        );",
+        )
+        .map_err(|_| {
+            AppError::new(
+                "ANALYSIS_DATABASE_ERROR",
+                "The analysis history table could not be initialized.",
+            )
+        })?;
 
     let columns = {
-        let mut statement = connection.prepare("PRAGMA table_info(analysis_runs)")
-            .map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The analysis run schema could not be inspected."))?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(1))
-            .map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The analysis run columns could not be listed."))?;
-        rows.collect::<Result<HashSet<_>, _>>()
-            .map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The analysis run columns could not be read."))?
+        let mut statement = connection
+            .prepare("PRAGMA table_info(analysis_runs)")
+            .map_err(|_| {
+                AppError::new(
+                    "ANALYSIS_DATABASE_ERROR",
+                    "The analysis run schema could not be inspected.",
+                )
+            })?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| {
+                AppError::new(
+                    "ANALYSIS_DATABASE_ERROR",
+                    "The analysis run columns could not be listed.",
+                )
+            })?;
+        rows.collect::<Result<HashSet<_>, _>>().map_err(|_| {
+            AppError::new(
+                "ANALYSIS_DATABASE_ERROR",
+                "The analysis run columns could not be read.",
+            )
+        })?
     };
     for (name, definition) in [
         ("primary_model", "TEXT NOT NULL DEFAULT 'gemini-3.6-flash'"),
@@ -354,65 +440,152 @@ pub(super) fn ensure_analysis_table(project_dir: &Path) -> Result<(), AppError> 
         ("automatic_fallback", "INTEGER NOT NULL DEFAULT 1"),
     ] {
         if !columns.contains(name) {
-            connection.execute(
-                &format!("ALTER TABLE analysis_runs ADD COLUMN {name} {definition}"),
-                [],
-            ).map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The analysis model routing fields could not be migrated."))?;
+            connection
+                .execute(
+                    &format!("ALTER TABLE analysis_runs ADD COLUMN {name} {definition}"),
+                    [],
+                )
+                .map_err(|_| {
+                    AppError::new(
+                        "ANALYSIS_DATABASE_ERROR",
+                        "The analysis model routing fields could not be migrated.",
+                    )
+                })?;
         }
     }
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS gemini_model_settings (
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS gemini_model_settings (
             id INTEGER PRIMARY KEY CHECK(id=1),
             primary_model TEXT NOT NULL,
             automatic_fallback INTEGER NOT NULL DEFAULT 1
         );
         INSERT OR IGNORE INTO gemini_model_settings (id, primary_model, automatic_fallback)
-        VALUES (1, 'gemini-3.6-flash', 1);"
-    ).map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The Gemini model settings table could not be initialized."))?;
+        VALUES (1, 'gemini-3.6-flash', 1);",
+        )
+        .map_err(|_| {
+            AppError::new(
+                "ANALYSIS_DATABASE_ERROR",
+                "The Gemini model settings table could not be initialized.",
+            )
+        })?;
     migrate_legacy_gemini_model_settings(&connection)?;
     Ok(())
 }
 
-pub(super) fn resolve_recording(project_dir: &Path, recording_id: &str) -> Result<(String, PathBuf), AppError> {
-    if recording_id.is_empty() || recording_id.len() > 128 || recording_id.chars().any(char::is_control) {
-        return Err(AppError::new("INVALID_RECORDING_ID", "The selected recording identifier is invalid."));
+pub(super) fn resolve_recording(
+    project_dir: &Path,
+    recording_id: &str,
+) -> Result<(String, PathBuf), AppError> {
+    if recording_id.is_empty()
+        || recording_id.len() > 128
+        || recording_id.chars().any(char::is_control)
+    {
+        return Err(AppError::new(
+            "INVALID_RECORDING_ID",
+            "The selected recording identifier is invalid.",
+        ));
     }
     let connection = db_connection(project_dir)?;
-    let file_name: String = connection.query_row(
-        "SELECT file_name FROM recordings WHERE id = ?1",
-        params![recording_id],
-        |row| row.get(0),
-    ).map_err(|_| AppError::new("RECORDING_NOT_FOUND", "This recording is not in the active project library."))?;
+    let file_name: String = connection
+        .query_row(
+            "SELECT file_name FROM recordings WHERE id = ?1",
+            params![recording_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            AppError::new(
+                "RECORDING_NOT_FOUND",
+                "This recording is not in the active project library.",
+            )
+        })?;
 
-    let root = project_dir.join("recordings").canonicalize()
-        .map_err(|_| AppError::new("RECORDING_NOT_FOUND", "The project's recordings folder is unavailable."))?;
-    let path = root.join(&file_name).canonicalize()
-        .map_err(|_| AppError::new("RECORDING_NOT_FOUND", "The original recording file could not be found."))?;
+    let root = project_dir.join("recordings").canonicalize().map_err(|_| {
+        AppError::new(
+            "RECORDING_NOT_FOUND",
+            "The project's recordings folder is unavailable.",
+        )
+    })?;
+    let path = root.join(&file_name).canonicalize().map_err(|_| {
+        AppError::new(
+            "RECORDING_NOT_FOUND",
+            "The original recording file could not be found.",
+        )
+    })?;
     if !path.starts_with(&root) || !path.is_file() {
-        return Err(AppError::new("RECORDING_PATH_INVALID", "The recording path is outside the active project's managed recordings folder."));
+        return Err(AppError::new(
+            "RECORDING_PATH_INVALID",
+            "The recording path is outside the active project's managed recordings folder.",
+        ));
     }
     Ok((file_name, path))
 }
 
 fn probe_video(path: &Path) -> Result<(f64, u32, u32), AppError> {
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-show_entries", "format=duration", "-of", "json"])
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "json",
+        ])
         .arg(path)
         .output()
-        .map_err(|_| AppError::new("FFPROBE_MISSING", "FFprobe is required for video analysis. It is normally included with FFmpeg."))?;
+        .map_err(|_| {
+            AppError::new(
+                "FFPROBE_MISSING",
+                "FFprobe is required for video analysis. It is normally included with FFmpeg.",
+            )
+        })?;
     if !output.status.success() {
-        return Err(AppError::new("VIDEO_PROBE_FAILED", "FFprobe could not read this recording. The file may be incomplete or unsupported."));
+        return Err(AppError::new(
+            "VIDEO_PROBE_FAILED",
+            "FFprobe could not read this recording. The file may be incomplete or unsupported.",
+        ));
     }
-    let probe: ProbeOutput = serde_json::from_slice(&output.stdout)
-        .map_err(|_| AppError::new("VIDEO_METADATA_INVALID", "FFprobe returned invalid video metadata."))?;
-    let stream = probe.streams.first().ok_or_else(|| AppError::new("VIDEO_STREAM_MISSING", "No video stream was found in this recording."))?;
-    let width = stream.width.filter(|v| *v > 0).ok_or_else(|| AppError::new("VIDEO_DIMENSIONS_INVALID", "The video width is invalid."))?;
-    let height = stream.height.filter(|v| *v > 0).ok_or_else(|| AppError::new("VIDEO_DIMENSIONS_INVALID", "The video height is invalid."))?;
-    let duration = probe.format.duration.as_deref().and_then(|v| v.parse::<f64>().ok())
+    let probe: ProbeOutput = serde_json::from_slice(&output.stdout).map_err(|_| {
+        AppError::new(
+            "VIDEO_METADATA_INVALID",
+            "FFprobe returned invalid video metadata.",
+        )
+    })?;
+    let stream = probe.streams.first().ok_or_else(|| {
+        AppError::new(
+            "VIDEO_STREAM_MISSING",
+            "No video stream was found in this recording.",
+        )
+    })?;
+    let width = stream
+        .width
+        .filter(|v| *v > 0)
+        .ok_or_else(|| AppError::new("VIDEO_DIMENSIONS_INVALID", "The video width is invalid."))?;
+    let height = stream
+        .height
+        .filter(|v| *v > 0)
+        .ok_or_else(|| AppError::new("VIDEO_DIMENSIONS_INVALID", "The video height is invalid."))?;
+    let duration = probe
+        .format
+        .duration
+        .as_deref()
+        .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or_else(|| AppError::new("VIDEO_DURATION_INVALID", "The recording duration could not be determined."))?;
+        .ok_or_else(|| {
+            AppError::new(
+                "VIDEO_DURATION_INVALID",
+                "The recording duration could not be determined.",
+            )
+        })?;
     if duration > 24.0 * 60.0 * 60.0 {
-        return Err(AppError::new("VIDEO_DURATION_UNSUPPORTED", "Recordings longer than 24 hours cannot be analyzed in this version."));
+        return Err(AppError::new(
+            "VIDEO_DURATION_UNSUPPORTED",
+            "Recordings longer than 24 hours cannot be analyzed in this version.",
+        ));
     }
     Ok((duration, width, height))
 }
@@ -474,21 +647,31 @@ fn extract_worker(
 ) {
     let result = (|| -> Result<(), AppError> {
         if cancelled.load(Ordering::SeqCst) {
-            return Err(AppError::new("ANALYSIS_CANCELLED", "Analysis was cancelled."));
+            return Err(AppError::new(
+                "ANALYSIS_CANCELLED",
+                "Analysis was cancelled.",
+            ));
         }
         let (duration, width, height) = probe_video(&source)?;
         let timestamps = sample_timestamps(duration);
         let run_dir = project_dir.join("analysis").join(&run_id);
         let frames_dir = run_dir.join("frames");
-        fs::create_dir_all(&frames_dir)
-            .map_err(|_| AppError::new("ANALYSIS_STORAGE_FAILED", "The analysis workspace could not be created."))?;
+        fs::create_dir_all(&frames_dir).map_err(|_| {
+            AppError::new(
+                "ANALYSIS_STORAGE_FAILED",
+                "The analysis workspace could not be created.",
+            )
+        })?;
 
         let (target_width, target_height) = scaled_dimension(width, height);
         let mut frames = Vec::with_capacity(timestamps.len());
         let mut total_bytes = 0_u64;
         for (index, timestamp_ms) in timestamps.iter().enumerate() {
             if cancelled.load(Ordering::SeqCst) {
-                return Err(AppError::new("ANALYSIS_CANCELLED", "Analysis was cancelled."));
+                return Err(AppError::new(
+                    "ANALYSIS_CANCELLED",
+                    "Analysis was cancelled.",
+                ));
             }
             let id = format!("frame-{index:03}");
             let relative_path = format!("frames/{id}.jpg");
@@ -501,13 +684,24 @@ fn extract_worker(
                 .args(["-frames:v", "1", "-vf", &filter, "-q:v", "8", "-y"])
                 .arg(&output)
                 .output()
-                .map_err(|_| AppError::new("FFMPEG_MISSING", "FFmpeg is required to extract analysis frames."))?;
+                .map_err(|_| {
+                    AppError::new(
+                        "FFMPEG_MISSING",
+                        "FFmpeg is required to extract analysis frames.",
+                    )
+                })?;
             if !command.status.success() {
-                return Err(AppError::new("FRAME_EXTRACTION_FAILED", "FFmpeg could not extract a representative frame from the original recording."));
+                return Err(AppError::new(
+                    "FRAME_EXTRACTION_FAILED",
+                    "FFmpeg could not extract a representative frame from the original recording.",
+                ));
             }
             let bytes = fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
             if bytes == 0 {
-                return Err(AppError::new("FRAME_EXTRACTION_FAILED", "A sampled frame was empty or unreadable."));
+                return Err(AppError::new(
+                    "FRAME_EXTRACTION_FAILED",
+                    "A sampled frame was empty or unreadable.",
+                ));
             }
             total_bytes = total_bytes.saturating_add(bytes);
             frames.push(FrameReference {
@@ -519,11 +713,25 @@ fn extract_worker(
                 mime_type: "image/jpeg".to_string(),
                 byte_size: bytes,
             });
-            set_run_status(&project_dir, &run_id, "extracting_frames", index + 1, timestamps.len(), total_bytes, Some(duration), None, None, None);
+            set_run_status(
+                &project_dir,
+                &run_id,
+                "extracting_frames",
+                index + 1,
+                timestamps.len(),
+                total_bytes,
+                Some(duration),
+                None,
+                None,
+                None,
+            );
         }
 
         if cancelled.load(Ordering::SeqCst) {
-            return Err(AppError::new("ANALYSIS_CANCELLED", "Analysis was cancelled."));
+            return Err(AppError::new(
+                "ANALYSIS_CANCELLED",
+                "Analysis was cancelled.",
+            ));
         }
         let manifest = FrameManifest {
             schema_version: 1,
@@ -543,25 +751,68 @@ fn extract_worker(
         };
         let manifest_path = run_dir.join("manifest.json");
         let temporary = run_dir.join("manifest.json.tmp");
-        let serialized = serde_json::to_vec_pretty(&manifest)
-            .map_err(|_| AppError::new("ANALYSIS_MANIFEST_FAILED", "The frame manifest could not be serialized."))?;
+        let serialized = serde_json::to_vec_pretty(&manifest).map_err(|_| {
+            AppError::new(
+                "ANALYSIS_MANIFEST_FAILED",
+                "The frame manifest could not be serialized.",
+            )
+        })?;
         {
-            let mut file = fs::File::create(&temporary)
-                .map_err(|_| AppError::new("ANALYSIS_MANIFEST_FAILED", "The frame manifest could not be written."))?;
+            let mut file = fs::File::create(&temporary).map_err(|_| {
+                AppError::new(
+                    "ANALYSIS_MANIFEST_FAILED",
+                    "The frame manifest could not be written.",
+                )
+            })?;
             file.write_all(&serialized)
                 .and_then(|_| file.sync_all())
-                .map_err(|_| AppError::new("ANALYSIS_MANIFEST_FAILED", "The frame manifest could not be saved."))?;
+                .map_err(|_| {
+                    AppError::new(
+                        "ANALYSIS_MANIFEST_FAILED",
+                        "The frame manifest could not be saved.",
+                    )
+                })?;
         }
-        fs::rename(&temporary, &manifest_path)
-            .map_err(|_| AppError::new("ANALYSIS_MANIFEST_FAILED", "The frame manifest could not be finalized."))?;
+        fs::rename(&temporary, &manifest_path).map_err(|_| {
+            AppError::new(
+                "ANALYSIS_MANIFEST_FAILED",
+                "The frame manifest could not be finalized.",
+            )
+        })?;
         let count = manifest.frames.len();
-        set_run_status(&project_dir, &run_id, "awaiting_cloud_consent", count, count, total_bytes, Some(duration), Some(&manifest_path), None, None);
+        set_run_status(
+            &project_dir,
+            &run_id,
+            "awaiting_cloud_consent",
+            count,
+            count,
+            total_bytes,
+            Some(duration),
+            Some(&manifest_path),
+            None,
+            None,
+        );
         Ok(())
     })();
 
     if let Err(error) = result {
-        let status = if error.code == "ANALYSIS_CANCELLED" { "cancelled" } else { "failed" };
-        set_run_status(&project_dir, &run_id, status, 0, 0, 0, None, None, None, Some(error.code));
+        let status = if error.code == "ANALYSIS_CANCELLED" {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        set_run_status(
+            &project_dir,
+            &run_id,
+            status,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            Some(error.code),
+        );
         let _ = fs::remove_dir_all(project_dir.join("analysis").join(&run_id).join("frames"));
     }
 }
@@ -573,28 +824,69 @@ pub fn start_analysis(
     language: String,
     state: State<'_, AppState>,
 ) -> Result<AnalysisStarted, AppError> {
-    if workflow_description.chars().count() > 2000 || workflow_description.chars().any(char::is_control) {
-        return Err(AppError::new("INVALID_WORKFLOW_DESCRIPTION", "The optional workflow description must be no longer than 2,000 characters."));
+    if workflow_description.chars().count() > 2000
+        || workflow_description.chars().any(char::is_control)
+    {
+        return Err(AppError::new(
+            "INVALID_WORKFLOW_DESCRIPTION",
+            "The optional workflow description must be no longer than 2,000 characters.",
+        ));
     }
     if !["auto", "en", "ar"].contains(&language.as_str()) {
-        return Err(AppError::new("INVALID_ANALYSIS_LANGUAGE", "Choose automatic, English, or Arabic output language."));
+        return Err(AppError::new(
+            "INVALID_ANALYSIS_LANGUAGE",
+            "Choose automatic, English, or Arabic output language.",
+        ));
     }
-    let recording = state.recording.lock().map_err(|_| AppError::new("STATE_LOCK_ERROR", "Recording state is temporarily unavailable."))?;
+    let recording = state.recording.lock().map_err(|_| {
+        AppError::new(
+            "STATE_LOCK_ERROR",
+            "Recording state is temporarily unavailable.",
+        )
+    })?;
     if recording.is_some() {
-        return Err(AppError::new("RECORDING_IN_PROGRESS", "Stop the recording before starting analysis."));
+        return Err(AppError::new(
+            "RECORDING_IN_PROGRESS",
+            "Stop the recording before starting analysis.",
+        ));
     }
     drop(recording);
 
-    let project_dir = state.active_project.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
-        .as_ref().cloned()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project before analyzing a recording."))?;
+    let project_dir = state
+        .active_project
+        .lock()
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| {
+            AppError::new(
+                "NO_ACTIVE_PROJECT",
+                "Open a project before analyzing a recording.",
+            )
+        })?;
 
     ensure_analysis_table(&project_dir)?;
     let (file_name, source) = resolve_recording(&project_dir, &recording_id)?;
-    if !Command::new("ffprobe").arg("-version").output().map(|o| o.status.success()).unwrap_or(false)
-        || !Command::new("ffmpeg").arg("-version").output().map(|o| o.status.success()).unwrap_or(false) {
-        return Err(AppError::new("VIDEO_TOOLS_MISSING", "FFmpeg and FFprobe are required for local video analysis. Install FFmpeg and retry."));
+    if !Command::new("ffprobe")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+        || !Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    {
+        return Err(AppError::new(
+            "VIDEO_TOOLS_MISSING",
+            "FFmpeg and FFprobe are required for local video analysis. Install FFmpeg and retry.",
+        ));
     }
 
     let connection = db_connection(&project_dir)?;
@@ -603,33 +895,54 @@ pub fn start_analysis(
         [], |row| row.get(0)
     ).unwrap_or(0);
     if active_runs > 0 {
-        return Err(AppError::new("ANALYSIS_ALREADY_ACTIVE", "Finish or cancel the current analysis run before starting another."));
+        return Err(AppError::new(
+            "ANALYSIS_ALREADY_ACTIVE",
+            "Finish or cancel the current analysis run before starting another.",
+        ));
     }
 
     let model_settings = settings_from_connection(&connection)?;
     let run_id = format!("a{}-{}", now_ms(), std::process::id());
-    connection.execute(
-        "INSERT INTO analysis_runs (
+    connection
+        .execute(
+            "INSERT INTO analysis_runs (
             id, recording_id, source_file_name, status, created_at, provider, model,
             primary_model, fallback_model, automatic_fallback, workflow_description, language
          )
          VALUES (?1, ?2, ?3, 'extracting_frames', ?4, 'gemini', ?5, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            run_id,
-            recording_id,
-            file_name,
-            now_ms().to_string(),
-            model_settings.primary_model,
-            model_settings.fallback_model,
-            if model_settings.automatic_fallback { 1_i64 } else { 0_i64 },
-            workflow_description,
-            language
-        ],
-    ).map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The analysis run could not be registered in the project."))?;
+            params![
+                run_id,
+                recording_id,
+                file_name,
+                now_ms().to_string(),
+                model_settings.primary_model,
+                model_settings.fallback_model,
+                if model_settings.automatic_fallback {
+                    1_i64
+                } else {
+                    0_i64
+                },
+                workflow_description,
+                language
+            ],
+        )
+        .map_err(|_| {
+            AppError::new(
+                "ANALYSIS_DATABASE_ERROR",
+                "The analysis run could not be registered in the project.",
+            )
+        })?;
 
     let cancellation = Arc::new(AtomicBool::new(false));
-    state.analysis_cancellations.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Analysis state is temporarily unavailable."))?
+    state
+        .analysis_cancellations
+        .lock()
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Analysis state is temporarily unavailable.",
+            )
+        })?
         .insert(run_id.clone(), Arc::clone(&cancellation));
 
     let worker_project = project_dir.clone();
@@ -637,7 +950,16 @@ pub fn start_analysis(
     let worker_recording = recording_id.clone();
     let worker_file_name = file_name.clone();
     thread::spawn(move || {
-        extract_worker(worker_project, worker_run, worker_recording, worker_file_name, source, workflow_description, language, cancellation);
+        extract_worker(
+            worker_project,
+            worker_run,
+            worker_recording,
+            worker_file_name,
+            source,
+            workflow_description,
+            language,
+            cancellation,
+        );
     });
 
     Ok(AnalysisStarted {
@@ -652,14 +974,30 @@ pub fn start_analysis(
 }
 
 #[tauri::command]
-pub fn get_analysis_status(run_id: String, state: State<'_, AppState>) -> Result<AnalysisStatus, AppError> {
+pub fn get_analysis_status(
+    run_id: String,
+    state: State<'_, AppState>,
+) -> Result<AnalysisStatus, AppError> {
     if !analysis_run_id_valid(&run_id) {
-        return Err(AppError::new("INVALID_ANALYSIS_RUN_ID", "The analysis run identifier is invalid."));
+        return Err(AppError::new(
+            "INVALID_ANALYSIS_RUN_ID",
+            "The analysis run identifier is invalid.",
+        ));
     }
-    let project_dir = state.active_project.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
-        .as_ref().cloned()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project to view its analysis."))?;
+    let project_dir = state
+        .active_project
+        .lock()
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| {
+            AppError::new("NO_ACTIVE_PROJECT", "Open a project to view its analysis.")
+        })?;
     ensure_analysis_table(&project_dir)?;
     let connection = db_connection(&project_dir)?;
     connection.query_row(
@@ -694,24 +1032,69 @@ pub fn get_analysis_status(run_id: String, state: State<'_, AppState>) -> Result
 #[tauri::command]
 pub fn cancel_analysis(run_id: String, state: State<'_, AppState>) -> Result<(), AppError> {
     if !analysis_run_id_valid(&run_id) {
-        return Err(AppError::new("INVALID_ANALYSIS_RUN_ID", "The analysis run identifier is invalid."));
+        return Err(AppError::new(
+            "INVALID_ANALYSIS_RUN_ID",
+            "The analysis run identifier is invalid.",
+        ));
     }
-    let project_dir = state.active_project.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
-        .as_ref().cloned()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project before cancelling analysis."))?;
+    let project_dir = state
+        .active_project
+        .lock()
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| {
+            AppError::new(
+                "NO_ACTIVE_PROJECT",
+                "Open a project before cancelling analysis.",
+            )
+        })?;
     let connection = db_connection(&project_dir)?;
-    let status: String = connection.query_row("SELECT status FROM analysis_runs WHERE id=?1", params![run_id], |row| row.get(0))
-        .map_err(|_| AppError::new("ANALYSIS_RUN_NOT_FOUND", "This analysis run could not be found."))?;
+    let status: String = connection
+        .query_row(
+            "SELECT status FROM analysis_runs WHERE id=?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            AppError::new(
+                "ANALYSIS_RUN_NOT_FOUND",
+                "This analysis run could not be found.",
+            )
+        })?;
     if ["completed", "failed", "cancelled"].contains(&status.as_str()) {
         return Ok(());
     }
-    if let Some(token) = state.analysis_cancellations.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Analysis state is temporarily unavailable."))?
-        .get(&run_id) {
+    if let Some(token) = state
+        .analysis_cancellations
+        .lock()
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Analysis state is temporarily unavailable.",
+            )
+        })?
+        .get(&run_id)
+    {
         token.store(true, Ordering::SeqCst);
     }
-    set_run_status(&project_dir, &run_id, "cancelled", 0, 0, 0, None, None, None, Some("ANALYSIS_CANCELLED"));
+    set_run_status(
+        &project_dir,
+        &run_id,
+        "cancelled",
+        0,
+        0,
+        0,
+        None,
+        None,
+        None,
+        Some("ANALYSIS_CANCELLED"),
+    );
     Ok(())
 }
 
@@ -743,14 +1126,23 @@ fn response_text(value: &Value) -> Option<String> {
             }
         }
     }
-    if found.is_empty() { None } else { Some(found.join("\n")) }
+    if found.is_empty() {
+        None
+    } else {
+        Some(found.join("\n"))
+    }
 }
 
 fn unknown_step_evidence_ids(draft: &AnalysisDraft, manifest: &FrameManifest) -> Vec<String> {
-    let known_frames: HashSet<&str> = manifest.frames.iter().map(|frame| frame.id.as_str()).collect();
+    let known_frames: HashSet<&str> = manifest
+        .frames
+        .iter()
+        .map(|frame| frame.id.as_str())
+        .collect();
     let mut seen = HashSet::new();
 
-    draft.steps
+    draft
+        .steps
         .iter()
         .flat_map(|step| step.evidence_frame_ids.iter())
         .filter(|id| !known_frames.contains(id.as_str()) && seen.insert(id.as_str()))
@@ -771,23 +1163,41 @@ fn validate_draft(draft: &AnalysisDraft, manifest: &FrameManifest) -> Result<(),
     if draft.schema_version != 1 {
         return Err(AppError::new(
             "ANALYSIS_SCHEMA_UNSUPPORTED",
-            format!("Unsupported tutorial schema version {}.", draft.schema_version),
+            format!(
+                "Unsupported tutorial schema version {}.",
+                draft.schema_version
+            ),
         ));
     }
     if draft.summary.trim().is_empty() {
-        return Err(AppError::new("ANALYSIS_OUTPUT_INVALID", "Draft validation failed: empty_summary."));
+        return Err(AppError::new(
+            "ANALYSIS_OUTPUT_INVALID",
+            "Draft validation failed: empty_summary.",
+        ));
     }
     if draft.summary.chars().count() > 4000 {
-        return Err(AppError::new("ANALYSIS_OUTPUT_INVALID", "Draft validation failed: summary_exceeds_4000_characters."));
+        return Err(AppError::new(
+            "ANALYSIS_OUTPUT_INVALID",
+            "Draft validation failed: summary_exceeds_4000_characters.",
+        ));
     }
     if draft.steps.is_empty() {
-        return Err(AppError::new("ANALYSIS_OUTPUT_INVALID", "Draft validation failed: no_tutorial_steps."));
+        return Err(AppError::new(
+            "ANALYSIS_OUTPUT_INVALID",
+            "Draft validation failed: no_tutorial_steps.",
+        ));
     }
     if draft.steps.len() > 60 {
-        return Err(AppError::new("ANALYSIS_OUTPUT_INVALID", "Draft validation failed: tutorial_step_count_exceeds_60."));
+        return Err(AppError::new(
+            "ANALYSIS_OUTPUT_INVALID",
+            "Draft validation failed: tutorial_step_count_exceeds_60.",
+        ));
     }
     if draft.zoom_suggestions.len() > 100 {
-        return Err(AppError::new("ANALYSIS_OUTPUT_INVALID", "Draft validation failed: zoom_suggestion_count_exceeds_100."));
+        return Err(AppError::new(
+            "ANALYSIS_OUTPUT_INVALID",
+            "Draft validation failed: zoom_suggestion_count_exceeds_100.",
+        ));
     }
 
     // Tutorial steps are core output and remain strict.
@@ -820,7 +1230,11 @@ fn validate_draft(draft: &AnalysisDraft, manifest: &FrameManifest) -> Result<(),
             Some("invalid_step_evidence_kind")
         } else if step.evidence_frame_ids.is_empty() {
             Some("step_has_no_evidence_frames")
-        } else if step.evidence_frame_ids.iter().any(|id| !known_frames.contains(id.as_str())) {
+        } else if step
+            .evidence_frame_ids
+            .iter()
+            .any(|id| !known_frames.contains(id.as_str()))
+        {
             Some("step_references_unknown_frame_id")
         } else {
             None
@@ -828,7 +1242,10 @@ fn validate_draft(draft: &AnalysisDraft, manifest: &FrameManifest) -> Result<(),
         if let Some(issue) = issue {
             return Err(AppError::new(
                 "ANALYSIS_OUTPUT_INVALID",
-                format!("Draft validation failed: tutorial_step[{}] {issue}.", index + 1),
+                format!(
+                    "Draft validation failed: tutorial_step[{}] {issue}.",
+                    index + 1
+                ),
             ));
         }
         previous_end = step.end_ms;
@@ -855,7 +1272,11 @@ fn filter_invalid_zoom_suggestions(
     manifest: &FrameManifest,
 ) -> Vec<RejectedZoomSuggestion> {
     let duration = manifest.source_duration_ms;
-    let known_frames: HashSet<&str> = manifest.frames.iter().map(|frame| frame.id.as_str()).collect();
+    let known_frames: HashSet<&str> = manifest
+        .frames
+        .iter()
+        .map(|frame| frame.id.as_str())
+        .collect();
     let mut seen_ids = HashSet::<String>::new();
     let mut valid = Vec::with_capacity(draft.zoom_suggestions.len());
     let mut rejected = Vec::new();
@@ -869,12 +1290,18 @@ fn filter_invalid_zoom_suggestions(
             Some("zoom_start_must_precede_end")
         } else if zoom.end_ms > duration {
             Some("zoom_end_exceeds_source_duration")
-        } else if !zoom.x.is_finite() || !zoom.y.is_finite()
-            || !zoom.width.is_finite() || !zoom.height.is_finite()
+        } else if !zoom.x.is_finite()
+            || !zoom.y.is_finite()
+            || !zoom.width.is_finite()
+            || !zoom.height.is_finite()
         {
             Some("zoom_geometry_contains_non_finite_values")
-        } else if zoom.x < 0.0 || zoom.y < 0.0 || zoom.width <= 0.0 || zoom.height <= 0.0
-            || zoom.x + zoom.width > 1.0 || zoom.y + zoom.height > 1.0
+        } else if zoom.x < 0.0
+            || zoom.y < 0.0
+            || zoom.width <= 0.0
+            || zoom.height <= 0.0
+            || zoom.x + zoom.width > 1.0
+            || zoom.y + zoom.height > 1.0
         {
             Some("zoom_geometry_out_of_bounds")
         } else if !zoom.target_scale.is_finite() || !(1.0..=3.0).contains(&zoom.target_scale) {
@@ -883,7 +1310,11 @@ fn filter_invalid_zoom_suggestions(
             Some("empty_zoom_rationale")
         } else if zoom.evidence_frame_ids.is_empty() {
             Some("zoom_has_no_evidence_frames")
-        } else if zoom.evidence_frame_ids.iter().any(|id| !known_frames.contains(id.as_str())) {
+        } else if zoom
+            .evidence_frame_ids
+            .iter()
+            .any(|id| !known_frames.contains(id.as_str()))
+        {
             Some("zoom_references_unknown_frame_id")
         } else {
             None
@@ -917,7 +1348,11 @@ fn filter_invalid_zoom_suggestions(
 }
 
 fn response_schema(manifest: &FrameManifest) -> Value {
-    let allowed_frame_ids = manifest.frames.iter().map(|frame| frame.id.clone()).collect::<Vec<_>>();
+    let allowed_frame_ids = manifest
+        .frames
+        .iter()
+        .map(|frame| frame.id.clone())
+        .collect::<Vec<_>>();
     json!({
         "type": "object",
         "properties": {
@@ -1074,10 +1509,7 @@ struct GeminiOutputDiagnostic<'a> {
     zoom_count: Option<usize>,
 }
 
-fn append_gemini_output_diagnostic(
-    run_dir: &Path,
-    details: GeminiOutputDiagnostic<'_>,
-) {
+fn append_gemini_output_diagnostic(run_dir: &Path, details: GeminiOutputDiagnostic<'_>) {
     // Deliberately store metadata and validation reasons only. Never log sampled
     // screenshots, workflow text, or the model-generated tutorial body.
     let diagnostic = json!({
@@ -1136,7 +1568,11 @@ fn append_gemini_zoom_omission_diagnostic(
     }
 }
 
-fn gemini_request_body(manifest: &FrameManifest, run_dir: &Path, model: &str) -> Result<Value, AppError> {
+fn gemini_request_body(
+    manifest: &FrameManifest,
+    run_dir: &Path,
+    model: &str,
+) -> Result<Value, AppError> {
     let mut content = vec![json!({
         "type":"text",
         "text": format!(
@@ -1149,15 +1585,34 @@ fn gemini_request_body(manifest: &FrameManifest, run_dir: &Path, model: &str) ->
             manifest.frames.iter().map(|f| format!("{}@{}ms", f.id, f.timestamp_ms)).collect::<Vec<_>>().join(", ")
         )
     })];
-    let canonical_run = run_dir.canonicalize()
-        .map_err(|_| AppError::new("ANALYSIS_PATH_INVALID", "The analysis run folder is unavailable."))?;
+    let canonical_run = run_dir.canonicalize().map_err(|_| {
+        AppError::new(
+            "ANALYSIS_PATH_INVALID",
+            "The analysis run folder is unavailable.",
+        )
+    })?;
     for frame in &manifest.frames {
-        let path = run_dir.join(&frame.relative_path).canonicalize()
-            .map_err(|_| AppError::new("ANALYSIS_FRAME_MISSING", "A sampled frame is no longer available. Prepare the analysis again."))?;
+        let path = run_dir
+            .join(&frame.relative_path)
+            .canonicalize()
+            .map_err(|_| {
+                AppError::new(
+                    "ANALYSIS_FRAME_MISSING",
+                    "A sampled frame is no longer available. Prepare the analysis again.",
+                )
+            })?;
         if !path.starts_with(&canonical_run) || !path.is_file() {
-            return Err(AppError::new("ANALYSIS_PATH_INVALID", "A sampled frame is outside the managed analysis folder."));
+            return Err(AppError::new(
+                "ANALYSIS_PATH_INVALID",
+                "A sampled frame is outside the managed analysis folder.",
+            ));
         }
-        let bytes = fs::read(path).map_err(|_| AppError::new("ANALYSIS_FRAME_MISSING", "A sampled frame is no longer available. Prepare the analysis again."))?;
+        let bytes = fs::read(path).map_err(|_| {
+            AppError::new(
+                "ANALYSIS_FRAME_MISSING",
+                "A sampled frame is no longer available. Prepare the analysis again.",
+            )
+        })?;
         content.push(json!({
             "type":"image",
             "data": BASE64.encode(bytes),
@@ -1175,7 +1630,9 @@ fn gemini_request_body(manifest: &FrameManifest, run_dir: &Path, model: &str) ->
         },
         "store": false
     });
-    let size = serde_json::to_vec(&body).map(|v| v.len()).unwrap_or(usize::MAX);
+    let size = serde_json::to_vec(&body)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
     if size > MAX_INLINE_REQUEST_BYTES {
         return Err(AppError::new("ANALYSIS_PAYLOAD_TOO_LARGE", "The sampled frames exceed Gemini's safe inline request size. Use a shorter recording or reduce the recording's visual complexity."));
     }
@@ -1197,9 +1654,13 @@ fn request_gemini_model(
     let mut last_error_code = "GEMINI_NETWORK_ERROR";
     for attempt in 0..3 {
         if cancellation.load(Ordering::SeqCst) {
-            return Err(AppError::new("ANALYSIS_CANCELLED", "Analysis was cancelled."));
+            return Err(AppError::new(
+                "ANALYSIS_CANCELLED",
+                "Analysis was cancelled.",
+            ));
         }
-        match client.post(GEMINI_ENDPOINT)
+        match client
+            .post(GEMINI_ENDPOINT)
             .header("x-goog-api-key", api_key)
             .header("api-revision", "2026-05-20")
             .header("content-type", "application/json")
@@ -1209,12 +1670,14 @@ fn request_gemini_model(
             Ok(result) if result.status().is_success() => return Ok(result),
             Ok(result) => {
                 let status = result.status().as_u16();
-                let request_id = result.headers()
+                let request_id = result
+                    .headers()
                     .get("x-goog-request-id")
                     .or_else(|| result.headers().get("x-request-id"))
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
-                let retry_after = result.headers()
+                let retry_after = result
+                    .headers()
                     .get("retry-after")
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
@@ -1253,7 +1716,10 @@ fn request_gemini_model(
                 if attempt < 2 {
                     for _ in 0..5 {
                         if cancellation.load(Ordering::SeqCst) {
-                            return Err(AppError::new("ANALYSIS_CANCELLED", "Analysis was cancelled while waiting to retry Gemini."));
+                            return Err(AppError::new(
+                                "ANALYSIS_CANCELLED",
+                                "Analysis was cancelled while waiting to retry Gemini.",
+                            ));
                         }
                         thread::sleep(Duration::from_millis(100 * (attempt + 1) as u64));
                     }
@@ -1262,9 +1728,15 @@ fn request_gemini_model(
         }
     }
     let message = match last_error_code {
-        "GEMINI_SERVER_ERROR" => format!("Gemini model {model} remained unavailable after automatic retries."),
-        "GEMINI_RATE_LIMITED" => format!("Gemini model {model} remained rate limited after automatic retries."),
-        _ => format!("Gemini model {model} could not complete the request after bounded network retries."),
+        "GEMINI_SERVER_ERROR" => {
+            format!("Gemini model {model} remained unavailable after automatic retries.")
+        }
+        "GEMINI_RATE_LIMITED" => {
+            format!("Gemini model {model} remained rate limited after automatic retries.")
+        }
+        _ => format!(
+            "Gemini model {model} could not complete the request after bounded network retries."
+        ),
     };
     Err(AppError::new(last_error_code, message))
 }
@@ -1290,11 +1762,18 @@ fn append_gemini_model_fallback(run_dir: &Path, primary_model: &str, fallback_mo
 fn analyze_worker(project_dir: PathBuf, run_id: String, cancellation: Arc<AtomicBool>) {
     let result = (|| -> Result<(), AppError> {
         if cancellation.load(Ordering::SeqCst) {
-            return Err(AppError::new("ANALYSIS_CANCELLED", "Analysis was cancelled."));
+            return Err(AppError::new(
+                "ANALYSIS_CANCELLED",
+                "Analysis was cancelled.",
+            ));
         }
         let entry = keyring_entry()?;
-        let api_key = entry.get_password()
-            .map_err(|_| AppError::new("GEMINI_API_KEY_MISSING", "Add your Gemini API key in Screenstory settings before sending sampled frames."))?;
+        let api_key = entry.get_password().map_err(|_| {
+            AppError::new(
+                "GEMINI_API_KEY_MISSING",
+                "Add your Gemini API key in Screenstory settings before sending sampled frames.",
+            )
+        })?;
         let connection = db_connection(&project_dir)?;
         let (manifest_path, workflow, language, recording_id, primary_model, fallback_model, automatic_fallback):
             (String, String, String, String, String, Option<String>, i64) = connection.query_row(
@@ -1304,26 +1783,64 @@ fn analyze_worker(project_dir: PathBuf, run_id: String, cancellation: Arc<Atomic
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
             ).map_err(|_| AppError::new("ANALYSIS_RUN_NOT_READY", "This analysis run is not ready to send to Gemini."))?;
         let manifest_path = PathBuf::from(manifest_path);
-        let canonical_run = project_dir.join("analysis").join(&run_id).canonicalize()
-            .map_err(|_| AppError::new("ANALYSIS_PATH_INVALID", "The analysis run folder is unavailable."))?;
-        let canonical_manifest = manifest_path.canonicalize()
-            .map_err(|_| AppError::new("ANALYSIS_MANIFEST_MISSING", "The frame manifest could not be read."))?;
+        let canonical_run = project_dir
+            .join("analysis")
+            .join(&run_id)
+            .canonicalize()
+            .map_err(|_| {
+                AppError::new(
+                    "ANALYSIS_PATH_INVALID",
+                    "The analysis run folder is unavailable.",
+                )
+            })?;
+        let canonical_manifest = manifest_path.canonicalize().map_err(|_| {
+            AppError::new(
+                "ANALYSIS_MANIFEST_MISSING",
+                "The frame manifest could not be read.",
+            )
+        })?;
         if !canonical_manifest.starts_with(&canonical_run) || !analysis_run_id_valid(&run_id) {
-            return Err(AppError::new("ANALYSIS_PATH_INVALID", "The analysis manifest path is outside its managed run folder."));
+            return Err(AppError::new(
+                "ANALYSIS_PATH_INVALID",
+                "The analysis manifest path is outside its managed run folder.",
+            ));
         }
-        let mut manifest: FrameManifest = serde_json::from_slice(&fs::read(&canonical_manifest).map_err(|_| AppError::new("ANALYSIS_MANIFEST_MISSING", "The frame manifest could not be read."))?)
-            .map_err(|_| AppError::new("ANALYSIS_MANIFEST_INVALID", "The frame manifest is invalid."))?;
+        let mut manifest: FrameManifest =
+            serde_json::from_slice(&fs::read(&canonical_manifest).map_err(|_| {
+                AppError::new(
+                    "ANALYSIS_MANIFEST_MISSING",
+                    "The frame manifest could not be read.",
+                )
+            })?)
+            .map_err(|_| {
+                AppError::new(
+                    "ANALYSIS_MANIFEST_INVALID",
+                    "The frame manifest is invalid.",
+                )
+            })?;
         manifest.workflow_description = workflow;
         manifest.language = language;
-        if manifest.recording_id != recording_id || manifest.run_id != run_id || manifest.frames.is_empty() || manifest.frames.len() > MAX_SUPPORTED_FRAMES {
-            return Err(AppError::new("ANALYSIS_MANIFEST_MISMATCH", "The analysis manifest does not match this run or contains an invalid frame count."));
+        if manifest.recording_id != recording_id
+            || manifest.run_id != run_id
+            || manifest.frames.is_empty()
+            || manifest.frames.len() > MAX_SUPPORTED_FRAMES
+        {
+            return Err(AppError::new(
+                "ANALYSIS_MANIFEST_MISMATCH",
+                "The analysis manifest does not match this run or contains an invalid frame count.",
+            ));
         }
         let run_dir = project_dir.join("analysis").join(&run_id);
         let client = Client::builder()
             .timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(20))
             .build()
-            .map_err(|_| AppError::new("GEMINI_CLIENT_ERROR", "The Gemini network client could not be initialized."))?;
+            .map_err(|_| {
+                AppError::new(
+                    "GEMINI_CLIENT_ERROR",
+                    "The Gemini network client could not be initialized.",
+                )
+            })?;
 
         if !is_supported_gemini_model(&primary_model) {
             return Err(AppError::new("GEMINI_MODEL_UNSUPPORTED", "This analysis run references a model that is not supported by this Screenstory version."));
@@ -1333,25 +1850,47 @@ fn analyze_worker(project_dir: PathBuf, run_id: String, cancellation: Arc<Atomic
         });
         let primary_body = gemini_request_body(&manifest, &run_dir, &primary_model)?;
         let (response, used_model) = match request_gemini_model(
-            &client, &api_key, &primary_model, &primary_body, &run_dir, cancellation.as_ref(),
+            &client,
+            &api_key,
+            &primary_model,
+            &primary_body,
+            &run_dir,
+            cancellation.as_ref(),
         ) {
             Ok(successful_response) => (successful_response, primary_model.clone()),
             Err(primary_error)
                 if should_use_gemini_fallback(primary_error.code, automatic_fallback != 0)
                     && valid_fallback.is_some() =>
             {
-                let fallback_name = valid_fallback.as_deref().expect("fallback was checked above");
+                let fallback_name = valid_fallback
+                    .as_deref()
+                    .expect("fallback was checked above");
                 append_gemini_model_fallback(&run_dir, &primary_model, fallback_name);
-                connection.execute(
-                    "UPDATE analysis_runs SET model=?1 WHERE id=?2",
-                    params![fallback_name, run_id],
-                ).map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The active fallback model could not be recorded."))?;
+                connection
+                    .execute(
+                        "UPDATE analysis_runs SET model=?1 WHERE id=?2",
+                        params![fallback_name, run_id],
+                    )
+                    .map_err(|_| {
+                        AppError::new(
+                            "ANALYSIS_DATABASE_ERROR",
+                            "The active fallback model could not be recorded.",
+                        )
+                    })?;
                 if cancellation.load(Ordering::SeqCst) {
-                    return Err(AppError::new("ANALYSIS_CANCELLED", "Analysis was cancelled before the fallback model request."));
+                    return Err(AppError::new(
+                        "ANALYSIS_CANCELLED",
+                        "Analysis was cancelled before the fallback model request.",
+                    ));
                 }
                 let fallback_body = gemini_request_body(&manifest, &run_dir, fallback_name)?;
                 match request_gemini_model(
-                    &client, &api_key, fallback_name, &fallback_body, &run_dir, cancellation.as_ref(),
+                    &client,
+                    &api_key,
+                    fallback_name,
+                    &fallback_body,
+                    &run_dir,
+                    cancellation.as_ref(),
                 ) {
                     Ok(successful_response) => (successful_response, fallback_name.to_string()),
                     Err(fallback_error) if fallback_error.code == "GEMINI_SERVER_ERROR" => {
@@ -1365,12 +1904,22 @@ fn analyze_worker(project_dir: PathBuf, run_id: String, cancellation: Arc<Atomic
             }
             Err(primary_error) => return Err(primary_error),
         };
-        connection.execute(
-            "UPDATE analysis_runs SET model=?1 WHERE id=?2",
-            params![used_model, run_id],
-        ).map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The model used for this analysis could not be recorded."))?;
+        connection
+            .execute(
+                "UPDATE analysis_runs SET model=?1 WHERE id=?2",
+                params![used_model, run_id],
+            )
+            .map_err(|_| {
+                AppError::new(
+                    "ANALYSIS_DATABASE_ERROR",
+                    "The model used for this analysis could not be recorded.",
+                )
+            })?;
         if cancellation.load(Ordering::SeqCst) {
-            return Err(AppError::new("ANALYSIS_CANCELLED", "Analysis was cancelled after the provider request."));
+            return Err(AppError::new(
+                "ANALYSIS_CANCELLED",
+                "Analysis was cancelled after the provider request.",
+            ));
         }
         let response_bytes = response.content_length().unwrap_or_default() as usize;
         let payload: Value = match response.json() {
@@ -1446,7 +1995,11 @@ fn analyze_worker(project_dir: PathBuf, run_id: String, cancellation: Arc<Atomic
             let diagnostic_reason = if unknown_ids.is_empty() {
                 error.message.clone()
             } else {
-                format!("{} Unrecognized frame IDs: {}.", error.message, unknown_ids.join(", "))
+                format!(
+                    "{} Unrecognized frame IDs: {}.",
+                    error.message,
+                    unknown_ids.join(", ")
+                )
             };
             append_gemini_output_diagnostic(
                 &run_dir,
@@ -1471,58 +2024,145 @@ fn analyze_worker(project_dir: PathBuf, run_id: String, cancellation: Arc<Atomic
         draft.language = manifest.language.clone();
         let draft_path = run_dir.join("draft.json");
         let temporary = run_dir.join("draft.json.tmp");
-        let bytes = serde_json::to_vec_pretty(&draft)
-            .map_err(|_| AppError::new("ANALYSIS_DRAFT_SAVE_FAILED", "The tutorial draft could not be serialized."))?;
+        let bytes = serde_json::to_vec_pretty(&draft).map_err(|_| {
+            AppError::new(
+                "ANALYSIS_DRAFT_SAVE_FAILED",
+                "The tutorial draft could not be serialized.",
+            )
+        })?;
         {
-            let mut file = fs::File::create(&temporary)
-                .map_err(|_| AppError::new("ANALYSIS_DRAFT_SAVE_FAILED", "The tutorial draft could not be written."))?;
-            file.write_all(&bytes).and_then(|_| file.sync_all())
-                .map_err(|_| AppError::new("ANALYSIS_DRAFT_SAVE_FAILED", "The tutorial draft could not be saved."))?;
+            let mut file = fs::File::create(&temporary).map_err(|_| {
+                AppError::new(
+                    "ANALYSIS_DRAFT_SAVE_FAILED",
+                    "The tutorial draft could not be written.",
+                )
+            })?;
+            file.write_all(&bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| {
+                    AppError::new(
+                        "ANALYSIS_DRAFT_SAVE_FAILED",
+                        "The tutorial draft could not be saved.",
+                    )
+                })?;
         }
-        fs::rename(&temporary, &draft_path)
-            .map_err(|_| AppError::new("ANALYSIS_DRAFT_SAVE_FAILED", "The tutorial draft could not be finalized."))?;
-        set_run_status(&project_dir, &run_id, "completed", manifest.frames.len(), manifest.frames.len(), manifest.total_bytes, Some(manifest.source_duration_ms as f64 / 1000.0), None, Some(&draft_path), None);
+        fs::rename(&temporary, &draft_path).map_err(|_| {
+            AppError::new(
+                "ANALYSIS_DRAFT_SAVE_FAILED",
+                "The tutorial draft could not be finalized.",
+            )
+        })?;
+        set_run_status(
+            &project_dir,
+            &run_id,
+            "completed",
+            manifest.frames.len(),
+            manifest.frames.len(),
+            manifest.total_bytes,
+            Some(manifest.source_duration_ms as f64 / 1000.0),
+            None,
+            Some(&draft_path),
+            None,
+        );
         Ok(())
     })();
 
     if let Err(error) = result {
-        let status = if error.code == "ANALYSIS_CANCELLED" { "cancelled" } else { "failed" };
-        set_run_status(&project_dir, &run_id, status, 0, 0, 0, None, None, None, Some(error.code));
+        let status = if error.code == "ANALYSIS_CANCELLED" {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        set_run_status(
+            &project_dir,
+            &run_id,
+            status,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            Some(error.code),
+        );
     }
 }
 
 #[tauri::command]
-pub fn send_analysis_to_gemini(
-    run_id: String,
-    state: State<'_, AppState>,
-) -> Result<(), AppError> {
+pub fn send_analysis_to_gemini(run_id: String, state: State<'_, AppState>) -> Result<(), AppError> {
     if !analysis_run_id_valid(&run_id) {
-        return Err(AppError::new("INVALID_ANALYSIS_RUN_ID", "The analysis run identifier is invalid."));
+        return Err(AppError::new(
+            "INVALID_ANALYSIS_RUN_ID",
+            "The analysis run identifier is invalid.",
+        ));
     }
-    let project_dir = state.active_project.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
-        .as_ref().cloned()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project before sending analysis."))?;
+    let project_dir = state
+        .active_project
+        .lock()
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| {
+            AppError::new(
+                "NO_ACTIVE_PROJECT",
+                "Open a project before sending analysis.",
+            )
+        })?;
     ensure_analysis_table(&project_dir)?;
     let entry = keyring_entry()?;
-    entry.get_password()
-        .map_err(|_| AppError::new("GEMINI_API_KEY_MISSING", "Add a Gemini API key in Screenstory settings before sending sampled frames."))?;
+    entry.get_password().map_err(|_| {
+        AppError::new(
+            "GEMINI_API_KEY_MISSING",
+            "Add a Gemini API key in Screenstory settings before sending sampled frames.",
+        )
+    })?;
     let connection = db_connection(&project_dir)?;
-    let (status, manifest_path): (String, Option<String>) = connection.query_row(
-        "SELECT status, manifest_path FROM analysis_runs WHERE id=?1",
-        params![run_id],
-        |row| Ok((row.get(0)?, row.get(1)?))
-    ).map_err(|_| AppError::new("ANALYSIS_RUN_NOT_FOUND", "This analysis run could not be found."))?;
+    let (status, manifest_path): (String, Option<String>) = connection
+        .query_row(
+            "SELECT status, manifest_path FROM analysis_runs WHERE id=?1",
+            params![run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| {
+            AppError::new(
+                "ANALYSIS_RUN_NOT_FOUND",
+                "This analysis run could not be found.",
+            )
+        })?;
     if status != "awaiting_cloud_consent" || manifest_path.is_none() {
-        return Err(AppError::new("ANALYSIS_RUN_NOT_READY", "Frame preparation must finish before cloud analysis can start."));
+        return Err(AppError::new(
+            "ANALYSIS_RUN_NOT_READY",
+            "Frame preparation must finish before cloud analysis can start.",
+        ));
     }
-    let cancellation = state.analysis_cancellations.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Analysis state is temporarily unavailable."))?
-        .get(&run_id).cloned().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    connection.execute(
-        "UPDATE analysis_runs SET status='sending_to_provider', consent_at=?1 WHERE id=?2",
-        params![now_ms().to_string(), run_id],
-    ).map_err(|_| AppError::new("ANALYSIS_DATABASE_ERROR", "The cloud-consent decision could not be recorded."))?;
+    let cancellation = state
+        .analysis_cancellations
+        .lock()
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Analysis state is temporarily unavailable.",
+            )
+        })?
+        .get(&run_id)
+        .cloned()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    connection
+        .execute(
+            "UPDATE analysis_runs SET status='sending_to_provider', consent_at=?1 WHERE id=?2",
+            params![now_ms().to_string(), run_id],
+        )
+        .map_err(|_| {
+            AppError::new(
+                "ANALYSIS_DATABASE_ERROR",
+                "The cloud-consent decision could not be recorded.",
+            )
+        })?;
     let worker_project = project_dir.clone();
     let worker_run = run_id.clone();
     let registry = Arc::clone(&state.analysis_cancellations);
@@ -1536,29 +2176,72 @@ pub fn send_analysis_to_gemini(
 }
 
 #[tauri::command]
-pub fn get_analysis_draft(run_id: String, state: State<'_, AppState>) -> Result<AnalysisDraft, AppError> {
+pub fn get_analysis_draft(
+    run_id: String,
+    state: State<'_, AppState>,
+) -> Result<AnalysisDraft, AppError> {
     if !analysis_run_id_valid(&run_id) {
-        return Err(AppError::new("INVALID_ANALYSIS_RUN_ID", "The analysis run identifier is invalid."));
+        return Err(AppError::new(
+            "INVALID_ANALYSIS_RUN_ID",
+            "The analysis run identifier is invalid.",
+        ));
     }
-    let project_dir = state.active_project.lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
-        .as_ref().cloned()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project to view its analysis draft."))?;
+    let project_dir = state
+        .active_project
+        .lock()
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| {
+            AppError::new(
+                "NO_ACTIVE_PROJECT",
+                "Open a project to view its analysis draft.",
+            )
+        })?;
     let run_dir = project_dir.join("analysis").join(&run_id);
-    let canonical_run = run_dir.canonicalize()
-        .map_err(|_| AppError::new("ANALYSIS_DRAFT_NOT_FOUND", "This analysis draft could not be found."))?;
-    let canonical_root = project_dir.join("analysis").canonicalize()
-        .map_err(|_| AppError::new("ANALYSIS_DRAFT_NOT_FOUND", "The project analysis folder is unavailable."))?;
+    let canonical_run = run_dir.canonicalize().map_err(|_| {
+        AppError::new(
+            "ANALYSIS_DRAFT_NOT_FOUND",
+            "This analysis draft could not be found.",
+        )
+    })?;
+    let canonical_root = project_dir.join("analysis").canonicalize().map_err(|_| {
+        AppError::new(
+            "ANALYSIS_DRAFT_NOT_FOUND",
+            "The project analysis folder is unavailable.",
+        )
+    })?;
     if !canonical_run.starts_with(canonical_root) {
-        return Err(AppError::new("ANALYSIS_PATH_INVALID", "The requested analysis draft is outside this project."));
+        return Err(AppError::new(
+            "ANALYSIS_PATH_INVALID",
+            "The requested analysis draft is outside this project.",
+        ));
     }
-    serde_json::from_slice(&fs::read(canonical_run.join("draft.json"))
-        .map_err(|_| AppError::new("ANALYSIS_DRAFT_NOT_FOUND", "The draft has not completed yet."))?)
-        .map_err(|_| AppError::new("ANALYSIS_DRAFT_INVALID", "The saved analysis draft is invalid."))
+    serde_json::from_slice(&fs::read(canonical_run.join("draft.json")).map_err(|_| {
+        AppError::new(
+            "ANALYSIS_DRAFT_NOT_FOUND",
+            "The draft has not completed yet.",
+        )
+    })?)
+    .map_err(|_| {
+        AppError::new(
+            "ANALYSIS_DRAFT_INVALID",
+            "The saved analysis draft is invalid.",
+        )
+    })
 }
 
 pub(super) fn analysis_run_id_valid(value: &str) -> bool {
-    value.starts_with('a') && value.len() > 2 && value.chars().all(|c| c == 'a' || c == '-' || c.is_ascii_digit())
+    value.starts_with('a')
+        && value.len() > 2
+        && value
+            .chars()
+            .all(|c| c == 'a' || c == '-' || c.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -1582,15 +2265,42 @@ mod tests {
 
     #[test]
     fn gemini_retry_decision_respects_provider_retry_after_without_retrying_early() {
-        assert_eq!(gemini_retry_decision(0, None), GeminiRetryDecision::Wait(Duration::from_secs(1)));
-        assert_eq!(gemini_retry_decision(1, None), GeminiRetryDecision::Wait(Duration::from_secs(2)));
-        assert_eq!(gemini_retry_decision(2, None), GeminiRetryDecision::Wait(Duration::from_secs(4)));
-        assert_eq!(gemini_retry_decision(0, Some("7")), GeminiRetryDecision::Wait(Duration::from_secs(7)));
-        assert_eq!(gemini_retry_decision(0, Some("30")), GeminiRetryDecision::Wait(Duration::from_secs(30)));
-        assert_eq!(gemini_retry_decision(0, Some("60")), GeminiRetryDecision::Wait(Duration::from_secs(60)));
-        assert_eq!(gemini_retry_decision(0, Some("61")), GeminiRetryDecision::Defer);
-        assert_eq!(gemini_retry_decision(0, Some("999")), GeminiRetryDecision::Defer);
-        assert_eq!(gemini_retry_decision(0, Some("not-a-number")), GeminiRetryDecision::Defer);
+        assert_eq!(
+            gemini_retry_decision(0, None),
+            GeminiRetryDecision::Wait(Duration::from_secs(1))
+        );
+        assert_eq!(
+            gemini_retry_decision(1, None),
+            GeminiRetryDecision::Wait(Duration::from_secs(2))
+        );
+        assert_eq!(
+            gemini_retry_decision(2, None),
+            GeminiRetryDecision::Wait(Duration::from_secs(4))
+        );
+        assert_eq!(
+            gemini_retry_decision(0, Some("7")),
+            GeminiRetryDecision::Wait(Duration::from_secs(7))
+        );
+        assert_eq!(
+            gemini_retry_decision(0, Some("30")),
+            GeminiRetryDecision::Wait(Duration::from_secs(30))
+        );
+        assert_eq!(
+            gemini_retry_decision(0, Some("60")),
+            GeminiRetryDecision::Wait(Duration::from_secs(60))
+        );
+        assert_eq!(
+            gemini_retry_decision(0, Some("61")),
+            GeminiRetryDecision::Defer
+        );
+        assert_eq!(
+            gemini_retry_decision(0, Some("999")),
+            GeminiRetryDecision::Defer
+        );
+        assert_eq!(
+            gemini_retry_decision(0, Some("not-a-number")),
+            GeminiRetryDecision::Defer
+        );
     }
 
     #[test]
@@ -1640,19 +2350,24 @@ mod tests {
     #[test]
     fn project_gemini_settings_default_to_flash_with_the_expected_fallback() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch(
-            "CREATE TABLE gemini_model_settings (
+        connection
+            .execute_batch(
+                "CREATE TABLE gemini_model_settings (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 primary_model TEXT NOT NULL,
                 automatic_fallback INTEGER NOT NULL DEFAULT 1
             );
             INSERT INTO gemini_model_settings (id, primary_model, automatic_fallback)
-            VALUES (1, 'gemini-3.6-flash', 1);"
-        ).unwrap();
+            VALUES (1, 'gemini-3.6-flash', 1);",
+            )
+            .unwrap();
 
         let defaults = settings_from_connection(&connection).unwrap();
         assert_eq!(defaults.primary_model, GEMINI_MODEL_FLASH);
-        assert_eq!(defaults.fallback_model.as_deref(), Some(GEMINI_MODEL_FLASH_LITE));
+        assert_eq!(
+            defaults.fallback_model.as_deref(),
+            Some(GEMINI_MODEL_FLASH_LITE)
+        );
         assert!(defaults.automatic_fallback);
 
         for (primary, fallback) in [
@@ -1682,18 +2397,17 @@ mod tests {
     #[test]
     fn legacy_project_gemini_preferences_migrate_to_gemini_36_flash() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch(
-            "CREATE TABLE gemini_model_settings (
+        connection
+            .execute_batch(
+                "CREATE TABLE gemini_model_settings (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 primary_model TEXT NOT NULL,
                 automatic_fallback INTEGER NOT NULL DEFAULT 1
-            );"
-        ).unwrap();
+            );",
+            )
+            .unwrap();
 
-        for legacy_model in [
-            LEGACY_GEMINI_MODEL_HYDROGEN,
-            LEGACY_GEMINI_MODEL_FLASH,
-        ] {
+        for legacy_model in [LEGACY_GEMINI_MODEL_HYDROGEN, LEGACY_GEMINI_MODEL_FLASH] {
             connection.execute(
                 "INSERT OR REPLACE INTO gemini_model_settings (id, primary_model, automatic_fallback)
                  VALUES (1, ?1, 1)",
@@ -1707,7 +2421,10 @@ mod tests {
 
     #[test]
     fn provider_error_body_redacts_api_key_and_is_bounded() {
-        let body = format!(r#"{{"message":"bad key: secret-value","detail":"{}"}}"#, "x".repeat(5000));
+        let body = format!(
+            r#"{{"message":"bad key: secret-value","detail":"{}"}}"#,
+            "x".repeat(5000)
+        );
         let redacted = redact_provider_error_body(&body, "secret-value");
         assert!(!redacted.contains("secret-value"));
         assert!(redacted.contains("[REDACTED]"));
@@ -1728,7 +2445,8 @@ mod tests {
             GeminiOutputDiagnostic {
                 model: GEMINI_MODEL_FLASH,
                 stage: "draft_validation",
-                reason: "Draft validation failed: tutorial_step[1] step_references_unknown_frame_id.",
+                reason:
+                    "Draft validation failed: tutorial_step[1] step_references_unknown_frame_id.",
                 interaction_id: Some("interaction-test-id"),
                 response_bytes: 1234,
                 schema_version: Some(1),
@@ -1767,7 +2485,6 @@ mod tests {
             Some("{\"schema_version\":1,\n\"summary\":\"Captured workflow\"}")
         );
     }
-
 
     fn test_frame_manifest() -> FrameManifest {
         FrameManifest {
@@ -1838,7 +2555,8 @@ mod tests {
                     "evidence_frame_ids": ["frame-000"]
                 }
             ]
-        })).unwrap();
+        }))
+        .unwrap();
 
         validate_draft(&draft, &manifest).unwrap();
         let rejected = filter_invalid_zoom_suggestions(&mut draft, &manifest);
@@ -1871,7 +2589,8 @@ mod tests {
                 "evidence_kind": "observed"
             }],
             "zoom_suggestions": []
-        })).unwrap();
+        }))
+        .unwrap();
 
         let error = validate_draft(&draft, &manifest).unwrap_err();
         assert_eq!(error.code, "ANALYSIS_OUTPUT_INVALID");
@@ -1921,7 +2640,9 @@ mod tests {
         assert!(app_output.get("zoomSuggestions").is_some());
         assert!(app_output["steps"][0].get("startMs").is_some());
         assert!(app_output["steps"][0].get("evidenceFrameIds").is_some());
-        assert!(app_output["zoomSuggestions"][0].get("targetScale").is_some());
+        assert!(app_output["zoomSuggestions"][0]
+            .get("targetScale")
+            .is_some());
     }
 
     #[test]
@@ -1942,7 +2663,9 @@ mod tests {
 
         let zoom_schema = &schema["properties"]["zoom_suggestions"]["items"];
         let zoom_required = zoom_schema["required"].as_array().unwrap();
-        assert!(zoom_required.iter().any(|value| value == "evidence_frame_ids"));
+        assert!(zoom_required
+            .iter()
+            .any(|value| value == "evidence_frame_ids"));
         assert_eq!(
             zoom_schema["properties"]["evidence_frame_ids"]["items"]["enum"],
             json!(["frame-000"])
@@ -1966,7 +2689,8 @@ mod tests {
                 "evidence_kind": "observed"
             }],
             "zoom_suggestions": []
-        })).unwrap();
+        }))
+        .unwrap();
 
         assert_eq!(
             unknown_step_evidence_ids(&draft, &manifest),

@@ -48,15 +48,32 @@ fn active_project(state: &AppState) -> Result<PathBuf, AppError> {
     state
         .active_project
         .lock()
-        .map_err(|_| AppError::new("STATE_LOCK_ERROR", "Project state is temporarily unavailable."))?
+        .map_err(|_| {
+            AppError::new(
+                "STATE_LOCK_ERROR",
+                "Project state is temporarily unavailable.",
+            )
+        })?
         .clone()
-        .ok_or_else(|| AppError::new("NO_ACTIVE_PROJECT", "Open a project before editing a recording."))
+        .ok_or_else(|| {
+            AppError::new(
+                "NO_ACTIVE_PROJECT",
+                "Open a project before editing a recording.",
+            )
+        })
 }
 
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, AppError> + Send + 'static) -> Result<T, AppError> {
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
     tauri::async_runtime::spawn_blocking(work)
         .await
-        .map_err(|_| AppError::new("BACKGROUND_TASK_FAILED", "A background task stopped unexpectedly. Try again."))?
+        .map_err(|_| {
+            AppError::new(
+                "BACKGROUND_TASK_FAILED",
+                "A background task stopped unexpectedly. Try again.",
+            )
+        })?
 }
 
 fn safe_cache_name(recording_id: &str) -> Result<&str, AppError> {
@@ -66,13 +83,23 @@ fn safe_cache_name(recording_id: &str) -> Result<&str, AppError> {
         && recording_id.len() <= 128
         && !recording_id.starts_with('.')
         && !recording_id.contains("..")
-        && recording_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
-    if valid { Ok(recording_id) } else {
-        Err(AppError::new("INVALID_RECORDING_ID", "The selected recording identifier is invalid."))
+        && recording_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if valid {
+        Ok(recording_id)
+    } else {
+        Err(AppError::new(
+            "INVALID_RECORDING_ID",
+            "The selected recording identifier is invalid.",
+        ))
     }
 }
 
-pub(crate) fn recording_media(project_dir: &Path, recording_id: &str) -> Result<RecordingMedia, AppError> {
+pub(crate) fn recording_media(
+    project_dir: &Path,
+    recording_id: &str,
+) -> Result<RecordingMedia, AppError> {
     let (_, source) = analysis::resolve_recording(project_dir, recording_id)?;
     let info = render::probe_video(&source)?;
     Ok(RecordingMedia {
@@ -96,8 +123,13 @@ fn thumbnail_count(duration_seconds: f64) -> u32 {
 /// finds the fresh cache instead of regenerating it.
 static FILMSTRIP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) fn filmstrip(project_dir: &Path, recording_id: &str) -> Result<Vec<FilmstripFrame>, AppError> {
-    let _guard = FILMSTRIP_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+pub(crate) fn filmstrip(
+    project_dir: &Path,
+    recording_id: &str,
+) -> Result<Vec<FilmstripFrame>, AppError> {
+    let _guard = FILMSTRIP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let cache_name = safe_cache_name(recording_id)?;
     let (file_name, source) = analysis::resolve_recording(project_dir, recording_id)?;
     let source_size_bytes = fs::metadata(&source).map(|meta| meta.len()).unwrap_or(0);
@@ -111,7 +143,10 @@ pub(crate) fn filmstrip(project_dir: &Path, recording_id: &str) -> Result<Vec<Fi
                 && manifest.source_file_name == file_name
                 && manifest.source_size_bytes == source_size_bytes
                 && !manifest.frames.is_empty()
-                && manifest.frames.iter().all(|frame| Path::new(&frame.path).is_file());
+                && manifest
+                    .frames
+                    .iter()
+                    .all(|frame| Path::new(&frame.path).is_file());
             if fresh {
                 return Ok(manifest.frames);
             }
@@ -122,12 +157,20 @@ pub(crate) fn filmstrip(project_dir: &Path, recording_id: &str) -> Result<Vec<Fi
     let count = thumbnail_count(info.duration_seconds);
     let rate = f64::from(count) / info.duration_seconds.max(0.1);
 
-    fs::create_dir_all(&cache_root)
-        .map_err(|_| AppError::new("FILMSTRIP_CACHE_FAILED", "Screenstory could not create the thumbnail cache in this project."))?;
+    fs::create_dir_all(&cache_root).map_err(|_| {
+        AppError::new(
+            "FILMSTRIP_CACHE_FAILED",
+            "Screenstory could not create the thumbnail cache in this project.",
+        )
+    })?;
     let staging = cache_root.join(format!(".{cache_name}.tmp-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staging);
-    fs::create_dir(&staging)
-        .map_err(|_| AppError::new("FILMSTRIP_CACHE_FAILED", "Screenstory could not create the thumbnail cache in this project."))?;
+    fs::create_dir(&staging).map_err(|_| {
+        AppError::new(
+            "FILMSTRIP_CACHE_FAILED",
+            "Screenstory could not create the thumbnail cache in this project.",
+        )
+    })?;
 
     let status = Command::new("ffmpeg")
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -146,14 +189,27 @@ pub(crate) fn filmstrip(project_dir: &Path, recording_id: &str) -> Result<Vec<Fi
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|_| AppError::new("FFMPEG_MISSING", "FFmpeg is required to show timeline thumbnails."))?;
+        .map_err(|_| {
+            AppError::new(
+                "FFMPEG_MISSING",
+                "FFmpeg is required to show timeline thumbnails.",
+            )
+        })?;
     if !status.success() {
         let _ = fs::remove_dir_all(&staging);
-        return Err(AppError::new("FILMSTRIP_FAILED", "FFmpeg could not create timeline thumbnails for this recording."));
+        return Err(AppError::new(
+            "FILMSTRIP_FAILED",
+            "FFmpeg could not create timeline thumbnails for this recording.",
+        ));
     }
 
     let mut names: Vec<String> = fs::read_dir(&staging)
-        .map_err(|_| AppError::new("FILMSTRIP_FAILED", "The timeline thumbnails could not be read."))?
+        .map_err(|_| {
+            AppError::new(
+                "FILMSTRIP_FAILED",
+                "The timeline thumbnails could not be read.",
+            )
+        })?
         .flatten()
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| name.starts_with("thumb-") && name.ends_with(".jpg"))
@@ -161,13 +217,20 @@ pub(crate) fn filmstrip(project_dir: &Path, recording_id: &str) -> Result<Vec<Fi
     names.sort();
     if names.is_empty() {
         let _ = fs::remove_dir_all(&staging);
-        return Err(AppError::new("FILMSTRIP_FAILED", "FFmpeg did not produce any timeline thumbnails."));
+        return Err(AppError::new(
+            "FILMSTRIP_FAILED",
+            "FFmpeg did not produce any timeline thumbnails.",
+        ));
     }
 
     // Replace any previous cache atomically enough for a disposable cache.
     let _ = fs::remove_dir_all(&target);
-    fs::rename(&staging, &target)
-        .map_err(|_| AppError::new("FILMSTRIP_CACHE_FAILED", "The thumbnail cache could not be saved."))?;
+    fs::rename(&staging, &target).map_err(|_| {
+        AppError::new(
+            "FILMSTRIP_CACHE_FAILED",
+            "The thumbnail cache could not be saved.",
+        )
+    })?;
 
     let frames: Vec<FilmstripFrame> = names
         .iter()
@@ -190,13 +253,19 @@ pub(crate) fn filmstrip(project_dir: &Path, recording_id: &str) -> Result<Vec<Fi
 }
 
 #[tauri::command]
-pub async fn get_recording_media(recording_id: String, state: State<'_, AppState>) -> Result<RecordingMedia, AppError> {
+pub async fn get_recording_media(
+    recording_id: String,
+    state: State<'_, AppState>,
+) -> Result<RecordingMedia, AppError> {
     let project_dir = active_project(&state)?;
     blocking(move || recording_media(&project_dir, &recording_id)).await
 }
 
 #[tauri::command]
-pub async fn get_filmstrip(recording_id: String, state: State<'_, AppState>) -> Result<Vec<FilmstripFrame>, AppError> {
+pub async fn get_filmstrip(
+    recording_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<FilmstripFrame>, AppError> {
     let project_dir = active_project(&state)?;
     blocking(move || filmstrip(&project_dir, &recording_id)).await
 }
@@ -225,8 +294,16 @@ mod tests {
 
     #[test]
     fn filmstrip_is_generated_inside_the_project_and_reused() {
-        let has_ffmpeg = Command::new("ffmpeg").arg("-version").output().map(|o| o.status.success()).unwrap_or(false)
-            && Command::new("ffprobe").arg("-version").output().map(|o| o.status.success()).unwrap_or(false);
+        let has_ffmpeg = Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+            && Command::new("ffprobe")
+                .arg("-version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
         if !has_ffmpeg {
             eprintln!("skipping: ffmpeg/ffprobe not installed");
             return;
@@ -235,10 +312,23 @@ mod tests {
         fs::create_dir_all(project.join("recordings")).unwrap();
         let video = project.join("recordings").join("rec-1.mp4");
         let made = Command::new("ffmpeg")
-            .args(["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=30:duration=6",
-                   "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=30:duration=6",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
             .arg(&video)
-            .status().unwrap();
+            .status()
+            .unwrap();
         if !made.success() {
             eprintln!("skipping: libx264 unavailable");
             fs::remove_dir_all(project).unwrap();
@@ -255,10 +345,18 @@ mod tests {
         assert!((5900..=6100).contains(&media.duration_ms));
 
         let frames = filmstrip(&project, "rec-1").unwrap();
-        assert!(frames.len() >= 7 && frames.len() <= 8, "got {} frames", frames.len());
+        assert!(
+            frames.len() >= 7 && frames.len() <= 8,
+            "got {} frames",
+            frames.len()
+        );
         assert_eq!(frames[0].time_ms, 0);
-        assert!(frames.windows(2).all(|pair| pair[0].time_ms < pair[1].time_ms));
-        assert!(frames.iter().all(|frame| Path::new(&frame.path).starts_with(project.join("cache").join("filmstrip"))));
+        assert!(frames
+            .windows(2)
+            .all(|pair| pair[0].time_ms < pair[1].time_ms));
+        assert!(frames.iter().all(
+            |frame| Path::new(&frame.path).starts_with(project.join("cache").join("filmstrip"))
+        ));
         // Second call is served from the cache without regenerating.
         let again = filmstrip(&project, "rec-1").unwrap();
         assert_eq!(frames, again);

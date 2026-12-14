@@ -14,8 +14,12 @@ fn git(args: &[&str]) -> Option<String> {
 fn main() {
     let commit = git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
     let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
-    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
-    println!("cargo:rustc-env=SCREENSTORY_GIT_COMMIT={commit}{}", if dirty { "-dirty" } else { "" });
+    let branch =
+        git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
+    println!(
+        "cargo:rustc-env=SCREENSTORY_GIT_COMMIT={commit}{}",
+        if dirty { "-dirty" } else { "" }
+    );
     println!("cargo:rustc-env=SCREENSTORY_GIT_BRANCH={branch}");
     // Re-run when HEAD moves or the index changes, so the embedded commit stays accurate.
     for path in ["../../../.git/HEAD", "../../../.git/index"] {

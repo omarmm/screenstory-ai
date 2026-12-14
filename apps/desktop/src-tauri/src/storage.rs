@@ -76,7 +76,9 @@ pub struct DiscoveredProject {
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     // A poisoned lock only means another thread panicked mid-update; the catalog on disk
     // is still consistent because writes are atomic.
-    CATALOG_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn has_database(directory: &Path) -> bool {
@@ -114,7 +116,10 @@ fn write_catalog(paths: &StoragePaths, catalog: &StorageCatalog) -> Result<(), S
 }
 
 /// Load → mutate → save (only if changed), under the process-wide catalog lock.
-fn update<T>(paths: &StoragePaths, change: impl FnOnce(&mut StorageCatalog) -> T) -> Result<T, String> {
+fn update<T>(
+    paths: &StoragePaths,
+    change: impl FnOnce(&mut StorageCatalog) -> T,
+) -> Result<T, String> {
     let _guard = lock();
     let mut catalog = read_catalog(paths)?;
     let before = catalog.clone();
@@ -130,10 +135,19 @@ pub fn load_catalog(paths: &StoragePaths) -> Result<StorageCatalog, String> {
     read_catalog(paths)
 }
 
-pub fn register_project(paths: &StoragePaths, id: &str, name: &str, directory: &Path) -> Result<(), String> {
+pub fn register_project(
+    paths: &StoragePaths,
+    id: &str,
+    name: &str,
+    directory: &Path,
+) -> Result<(), String> {
     update(paths, |catalog| {
-        catalog.project_paths.insert(id.to_string(), directory.to_path_buf());
-        catalog.project_names.insert(id.to_string(), name.to_string());
+        catalog
+            .project_paths
+            .insert(id.to_string(), directory.to_path_buf());
+        catalog
+            .project_names
+            .insert(id.to_string(), name.to_string());
     })
 }
 
@@ -147,7 +161,8 @@ pub fn unregister_project(paths: &StoragePaths, id: &str) -> Result<(), String> 
 /// Remove a project from the list *without touching any files*.
 /// Only allowed while its folder is unavailable; available projects are rediscovered anyway.
 pub fn forget_unavailable_project(paths: &StoragePaths, id: &str) -> Result<(), String> {
-    update(paths, |catalog| match catalog.project_paths.get(id) {
+    update(paths, |catalog| {
+        match catalog.project_paths.get(id) {
         None => Err("This project is not in the project list.".to_string()),
         Some(path) if has_database(path) => Err(
             "This project's folder is available. Open it, or delete it from the project list instead.".to_string(),
@@ -157,6 +172,7 @@ pub fn forget_unavailable_project(paths: &StoragePaths, id: &str) -> Result<(), 
             catalog.project_names.remove(id);
             Ok(())
         }
+    }
     })?
 }
 
@@ -171,7 +187,12 @@ pub fn set_storage_root(paths: &StoragePaths, root: &Path) -> Result<StorageCata
 /// Folders scanned for projects. Read-only: nothing here is created.
 pub fn discovery_roots(paths: &StoragePaths, catalog: &StorageCatalog) -> Vec<PathBuf> {
     let mut roots = vec![paths.default_root.clone(), catalog.storage_root.clone()];
-    roots.extend(catalog.project_paths.values().filter_map(|path| path.parent().map(Path::to_path_buf)));
+    roots.extend(
+        catalog
+            .project_paths
+            .values()
+            .filter_map(|path| path.parent().map(Path::to_path_buf)),
+    );
     roots.sort();
     roots.dedup();
     roots
@@ -211,32 +232,64 @@ pub fn discover_projects(
             if has_database(&directory) {
                 if let Some(identity) = identify(&directory).filter(|identity| identity.id == id) {
                     catalog.project_names.insert(id.clone(), identity.name);
-                    found.insert(id.clone(), DiscoveredProject { id, directory, available: true, cached_name: None });
+                    found.insert(
+                        id.clone(),
+                        DiscoveredProject {
+                            id,
+                            directory,
+                            available: true,
+                            cached_name: None,
+                        },
+                    );
                     continue;
                 }
             }
-            found.insert(id.clone(), DiscoveredProject {
-                cached_name: catalog.project_names.get(&id).cloned(),
-                id,
-                directory,
-                available: false,
-            });
+            found.insert(
+                id.clone(),
+                DiscoveredProject {
+                    cached_name: catalog.project_names.get(&id).cloned(),
+                    id,
+                    directory,
+                    available: false,
+                },
+            );
         }
 
         // 2. Scan known folders for projects that are not registered yet (or whose registered
         //    folder disappeared but which exist in a known folder).
         for root in discovery_roots(paths, catalog) {
-            let Ok(entries) = fs::read_dir(&root) else { continue };
+            let Ok(entries) = fs::read_dir(&root) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let directory = entry.path();
-                if !directory.is_dir() || !has_database(&directory) { continue; }
-                let Some(identity) = identify(&directory) else { continue };
-                if found.get(&identity.id).is_some_and(|existing| existing.available) { continue; }
-                catalog.project_paths.insert(identity.id.clone(), directory.clone());
-                catalog.project_names.insert(identity.id.clone(), identity.name);
-                found.insert(identity.id.clone(), DiscoveredProject {
-                    id: identity.id, directory, available: true, cached_name: None,
-                });
+                if !directory.is_dir() || !has_database(&directory) {
+                    continue;
+                }
+                let Some(identity) = identify(&directory) else {
+                    continue;
+                };
+                if found
+                    .get(&identity.id)
+                    .is_some_and(|existing| existing.available)
+                {
+                    continue;
+                }
+                catalog
+                    .project_paths
+                    .insert(identity.id.clone(), directory.clone());
+                catalog
+                    .project_names
+                    .insert(identity.id.clone(), identity.name);
+                found.insert(
+                    identity.id.clone(),
+                    DiscoveredProject {
+                        id: identity.id,
+                        directory,
+                        available: true,
+                        cached_name: None,
+                    },
+                );
             }
         }
 
@@ -259,7 +312,9 @@ pub fn resolve_project(paths: &StoragePaths, id: &str) -> Result<PathBuf, String
         let candidate = root.join(id);
         if has_database(&candidate) {
             update(paths, |catalog| {
-                catalog.project_paths.insert(id.to_string(), candidate.clone());
+                catalog
+                    .project_paths
+                    .insert(id.to_string(), candidate.clone());
             })?;
             return Ok(candidate);
         }
@@ -280,13 +335,16 @@ pub fn validate_storage_root(raw: &str) -> Result<PathBuf, String> {
     }
     fs::create_dir_all(&requested)
         .map_err(|_| "Screenstory cannot create or access this folder.".to_string())?;
-    let canonical = requested.canonicalize()
+    let canonical = requested
+        .canonicalize()
         .map_err(|_| "The selected folder could not be resolved.".to_string())?;
     let probe = canonical.join(format!(".screenstory-write-check-{}", std::process::id()));
     fs::write(&probe, b"screenstory")
         .map_err(|_| "Screenstory does not have permission to write to this folder.".to_string())?;
-    fs::remove_file(probe)
-        .map_err(|_| "The folder passed the write check, but the temporary check file could not be removed.".to_string())?;
+    fs::remove_file(probe).map_err(|_| {
+        "The folder passed the write check, but the temporary check file could not be removed."
+            .to_string()
+    })?;
     Ok(canonical)
 }
 
@@ -298,7 +356,10 @@ pub(crate) mod tests {
         let dir = base.join(format!(
             "screenstory-{label}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -306,8 +367,15 @@ pub(crate) mod tests {
 
     pub(crate) fn test_paths(sandbox: &Path) -> StoragePaths {
         StoragePaths {
-            config_file: sandbox.join("config").join("screenstory").join("storage.json"),
-            default_root: sandbox.join("home").join("Videos").join("Screenstory").join("Projects"),
+            config_file: sandbox
+                .join("config")
+                .join("screenstory")
+                .join("storage.json"),
+            default_root: sandbox
+                .join("home")
+                .join("Videos")
+                .join("Screenstory")
+                .join("Projects"),
         }
     }
 
@@ -321,7 +389,10 @@ pub(crate) mod tests {
     /// Identity from the fake database file contents (the id) and the folder name.
     fn identify(dir: &Path) -> Option<ProjectIdentity> {
         let id = fs::read_to_string(dir.join(PROJECT_DATABASE)).ok()?;
-        Some(ProjectIdentity { name: format!("Project {id}"), id })
+        Some(ProjectIdentity {
+            name: format!("Project {id}"),
+            id,
+        })
     }
 
     #[test]
@@ -358,9 +429,15 @@ pub(crate) mod tests {
         let fresh = fake_project(&new_root, "p200-1");
 
         let projects = discover_projects(&paths, identify).unwrap();
-        let ids: Vec<_> = projects.iter().map(|p| (p.id.as_str(), p.available)).collect();
+        let ids: Vec<_> = projects
+            .iter()
+            .map(|p| (p.id.as_str(), p.available))
+            .collect();
         assert_eq!(ids, vec![("p100-1", true), ("p200-1", true)]);
-        assert!(old.join(PROJECT_DATABASE).is_file(), "old project must not move");
+        assert!(
+            old.join(PROJECT_DATABASE).is_file(),
+            "old project must not move"
+        );
         assert_eq!(resolve_project(&paths, "p100-1").unwrap(), old);
         assert_eq!(resolve_project(&paths, "p200-1").unwrap(), fresh);
         fs::remove_dir_all(sandbox).unwrap();
@@ -372,16 +449,34 @@ pub(crate) mod tests {
         let paths = test_paths(&sandbox);
         let unmounted = sandbox.join("mnt").join("data").join("Screenstory");
         set_storage_root(&paths, &unmounted).unwrap();
-        register_project(&paths, "p300-1", "On external drive", &unmounted.join("p300-1")).unwrap();
+        register_project(
+            &paths,
+            "p300-1",
+            "On external drive",
+            &unmounted.join("p300-1"),
+        )
+        .unwrap();
 
         let projects = discover_projects(&paths, identify).unwrap();
-        assert!(!unmounted.exists(), "discovery must not create the missing storage folder");
-        assert!(!paths.default_root.exists(), "discovery must not create the default folder");
+        assert!(
+            !unmounted.exists(),
+            "discovery must not create the missing storage folder"
+        );
+        assert!(
+            !paths.default_root.exists(),
+            "discovery must not create the default folder"
+        );
         assert_eq!(projects.len(), 1);
         assert!(!projects[0].available);
-        assert_eq!(projects[0].cached_name.as_deref(), Some("On external drive"));
+        assert_eq!(
+            projects[0].cached_name.as_deref(),
+            Some("On external drive")
+        );
         // Still registered after discovery: unavailable projects are never dropped.
-        assert!(load_catalog(&paths).unwrap().project_paths.contains_key("p300-1"));
+        assert!(load_catalog(&paths)
+            .unwrap()
+            .project_paths
+            .contains_key("p300-1"));
         fs::remove_dir_all(sandbox).unwrap();
     }
 
@@ -416,7 +511,10 @@ pub(crate) mod tests {
             assert_eq!(projects.len(), 1);
             assert_eq!(projects[0].directory, original);
         }
-        assert_eq!(load_catalog(&paths).unwrap().project_paths["p400-1"], original);
+        assert_eq!(
+            load_catalog(&paths).unwrap().project_paths["p400-1"],
+            original
+        );
         fs::remove_dir_all(sandbox).unwrap();
     }
 
@@ -426,7 +524,13 @@ pub(crate) mod tests {
         let paths = test_paths(&sandbox);
         let present = fake_project(&paths.default_root, "p500-1");
         register_project(&paths, "p500-1", "Present", &present).unwrap();
-        register_project(&paths, "p600-1", "Gone", &sandbox.join("missing").join("p600-1")).unwrap();
+        register_project(
+            &paths,
+            "p600-1",
+            "Gone",
+            &sandbox.join("missing").join("p600-1"),
+        )
+        .unwrap();
 
         assert!(forget_unavailable_project(&paths, "p500-1").is_err());
         assert!(present.join(PROJECT_DATABASE).is_file());
@@ -443,10 +547,16 @@ pub(crate) mod tests {
         let paths = test_paths(&sandbox);
         fake_project(&paths.default_root, "p700-1");
         discover_projects(&paths, identify).unwrap();
-        let first = fs::metadata(&paths.config_file).unwrap().modified().unwrap();
+        let first = fs::metadata(&paths.config_file)
+            .unwrap()
+            .modified()
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         discover_projects(&paths, identify).unwrap();
-        let second = fs::metadata(&paths.config_file).unwrap().modified().unwrap();
+        let second = fs::metadata(&paths.config_file)
+            .unwrap()
+            .modified()
+            .unwrap();
         assert_eq!(first, second);
         fs::remove_dir_all(sandbox).unwrap();
     }

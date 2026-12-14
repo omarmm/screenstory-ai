@@ -60,11 +60,7 @@ fn intern(connection: &RustConnection, name: &[u8]) -> Result<Atom, String> {
         .map_err(|_| "Could not query the X11 window metadata.".to_string())
 }
 
-fn property(
-    connection: &RustConnection,
-    window: Window,
-    property_atom: Atom,
-) -> Option<Vec<u8>> {
+fn property(connection: &RustConnection, window: Window, property_atom: Atom) -> Option<Vec<u8>> {
     connection
         .get_property(false, window, property_atom, AtomEnum::ANY, 0, 4096)
         .ok()?
@@ -73,11 +69,7 @@ fn property(
         .map(|reply| reply.value)
 }
 
-fn property_u32(
-    connection: &RustConnection,
-    window: Window,
-    property_atom: Atom,
-) -> Option<u32> {
+fn property_u32(connection: &RustConnection, window: Window, property_atom: Atom) -> Option<u32> {
     let reply = connection
         .get_property(false, window, property_atom, AtomEnum::ANY, 0, 8)
         .ok()?
@@ -139,7 +131,11 @@ fn window_info(
     window: Window,
     atoms: &WindowAtoms,
 ) -> Option<X11Window> {
-    let attributes = connection.get_window_attributes(window).ok()?.reply().ok()?;
+    let attributes = connection
+        .get_window_attributes(window)
+        .ok()?
+        .reply()
+        .ok()?;
     let geometry = connection.get_geometry(window).ok()?.reply().ok()?;
     if geometry.width < 80 || geometry.height < 50 {
         return None;
@@ -283,7 +279,10 @@ mod tests {
 
     #[test]
     fn display_dimension_fields_are_unsigned_and_serializable() {
-        let display = X11Display { width: 1920, height: 1080 };
+        let display = X11Display {
+            width: 1920,
+            height: 1080,
+        };
         let encoded = serde_json::to_string(&display).unwrap();
         assert!(encoded.contains("\"width\":1920"));
         assert!(encoded.contains("\"height\":1080"));
